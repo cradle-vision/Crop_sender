@@ -208,6 +208,11 @@ class MainAgent:
             'replay_minio_workers': _env_int('KAFKA_REPLAY_MINIO_WORKERS', 8, 1, 32),
             'replay_prefetch_ahead': _env_int('KAFKA_REPLAY_PREFETCH_AHEAD', 32, 1, 500),
             'replay_minio_retries': _env_int('KAFKA_REPLAY_MINIO_RETRIES', 3, 1, 10),
+            'backlog_count_cache_sec': max(0.0, _env_float('KAFKA_BACKLOG_COUNT_CACHE_SEC', 5.0)),
+            'async_live': _env_bool('KAFKA_ASYNC_LIVE', True),
+            'replay_kafka_batch': _env_int('KAFKA_REPLAY_KAFKA_BATCH', 200, 1, 5000),
+            'buffer_min_free_pct': max(0.0, _env_float('KAFKA_BUFFER_MIN_FREE_PCT', 10.0)),
+            'minio_retry_sec': max(0.0, _env_float('MINIO_RETRY_SEC', 30.0)),
         }
         print(
             f"[Main Agent] Kafka buffer: enabled={resilience_config['buffer_enabled']}, "
