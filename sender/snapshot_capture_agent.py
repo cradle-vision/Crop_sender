@@ -633,7 +633,32 @@ class SnapshotCaptureAgent:
                             f"[Capture Agent {self.camera_id}] FFmpeg: {stderr_tail}"
                         )
             if self.is_running:
-                time.sleep(self._reconnect_sec)
+                time.sleep(self._next_reconnect_delay(got_frame, stderr_tail))
+
+    def _next_reconnect_delay(self, got_frame: bool, stderr_tail: str) -> float:
+        """Seconds to wait before the next connect attempt.
+
+        A wrong password (401) used to be retried every 3 s forever. Many cameras lock the
+        account after repeated failed logins, which then also blocks the right password, so
+        auth failures back off up to CAPTURE_AUTH_BACKOFF_MAX_SEC. Other failures keep the
+        short delay: a camera that rebooted should be picked up quickly.
+        """
+        if got_frame:
+            self._auth_failures = 0
+            return self._reconnect_sec
+        tail = (stderr_tail or "").lower()
+        if "401" in tail or "unauthorized" in tail:
+            self._auth_failures = getattr(self, "_auth_failures", 0) + 1
+            cap = max(self._reconnect_sec, _env_float("CAPTURE_AUTH_BACKOFF_MAX_SEC", 300.0))
+            delay = min(cap, self._reconnect_sec * (2 ** min(self._auth_failures, 10)))
+            if self._auth_failures in (1, 3) or delay >= cap:
+                print(
+                    f"[Capture Agent {self.camera_id}] Camera rejected the password (401), "
+                    f"attempt {self._auth_failures}; next try in {delay:.0f}s"
+                )
+            return delay
+        self._auth_failures = 0
+        return self._reconnect_sec
 
     def update_fps(self, new_fps: float):
         self.fps = max(0.0, float(new_fps))
