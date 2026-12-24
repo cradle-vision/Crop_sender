@@ -18,6 +18,8 @@ class CameraInfo:
     source: Union[int, str]  # URL/path for stream source
     type: str  # 'rtsp', 'http', 'file'
     ip_address: Optional[str] = None
+    # IP the backend reported last. ip_address can differ after a local MAC rediscovery.
+    backend_ip_address: Optional[str] = None
     health_ip_address: Optional[str] = None
     mac_address: Optional[str] = None
     port: Optional[int] = None
@@ -48,6 +50,22 @@ class CameraInfo:
     exclude_zones_active: Optional[bool] = None
 
 
+def backend_ip_decision(effective_ip: str, last_backend_ip: Optional[str], backend_ip: str) -> str:
+    """Who owns the camera IP after a backend reload.
+
+    effective_ip: what capture uses now (may be a local MAC rediscovery).
+    last_backend_ip: what the backend reported on the previous load, None if never recorded.
+    backend_ip: what the backend reports now.
+    """
+    if not effective_ip or not backend_ip or effective_ip == backend_ip:
+        return "same"
+    if last_backend_ip is None:
+        return "unknown"  # saved by an older agent: cannot tell who changed the IP
+    if backend_ip == last_backend_ip:
+        return "keep_recovered"  # backend did not change anything; our rediscovery stands
+    return "backend_moved"
+
+
 class CameraManager:
     """Camera manager"""
     
@@ -63,20 +81,27 @@ class CameraManager:
         self.auto_save = auto_save
         self.cameras: Dict[str, CameraInfo] = {}
         self._ip_changed_camera_ids: List[str] = []
+        self._kept_recovered_ips: List[tuple[str, str, str]] = []
         if config_file and os.path.exists(config_file) and not os.path.isdir(config_file):
             self.load_cameras()
     
     def load_cameras_from_data(self, data: dict) -> None:
         """Load cameras from dict (same structure as YAML or API: { 'cameras': [ {...}, ... ] })."""
+        try:
+            from camera_net import replace_host_in_url
+        except ImportError:
+            from sender.camera_net import replace_host_in_url  # type: ignore
         previous_state = {
             cid: (
                 str(getattr(cam, "ip_address", None) or "").strip(),
                 getattr(cam, "mac_address", None),
+                getattr(cam, "backend_ip_address", None),
             )
             for cid, cam in self.cameras.items()
         }
         self.cameras = {}
         self._ip_changed_camera_ids: List[str] = []
+        self._kept_recovered_ips: List[tuple[str, str, str]] = []
         cameras_list = data.get('cameras')
         if not isinstance(cameras_list, list):
             for key in ('items', 'data', 'results', 'content', 'records'):
@@ -284,21 +309,37 @@ class CameraManager:
             if not filtered.get('name'):
                 filtered['name'] = filtered.get('camera_id') or 'camera'
             cam_key = str(filtered.get("camera_id"))
-            prev_ip, prev_mac = previous_state.get(cam_key, ("", None))
+            prev_ip, prev_mac, prev_backend_ip = previous_state.get(cam_key, ("", None, None))
             new_ip = str(filtered.get("ip_address") or "").strip()
-            if prev_ip and new_ip and prev_ip != new_ip:
+            filtered["backend_ip_address"] = new_ip or None
+            decision = backend_ip_decision(prev_ip, prev_backend_ip, new_ip)
+            if decision == "backend_moved":
                 # Backend moved this camera to another IP — drop old MAC and re-learn.
                 filtered["mac_address"] = None
                 self._ip_changed_camera_ids.append(cam_key)
                 print(
                     f"[Camera Manager] Backend IP changed for {cam_key}: "
-                    f"{prev_ip} -> {new_ip}; clearing MAC for re-learn"
+                    f"{prev_backend_ip} -> {new_ip}; clearing MAC for re-learn"
                 )
             elif not filtered.get("mac_address"):
-                # Keep locally learned MAC only when IP did not change.
+                # Keep the locally learned MAC: the backend did not move the camera.
                 filtered["mac_address"] = prev_mac
             try:
                 camera = CameraInfo(**filtered)
+                if decision == "keep_recovered":
+                    camera.ip_address = prev_ip
+                    if isinstance(camera.source, str) and camera.source:
+                        camera.source = replace_host_in_url(camera.source, new_ip, prev_ip)
+                    self._kept_recovered_ips.append((cam_key, new_ip, prev_ip))
+                    print(
+                        f"[Camera Manager] Backend still has old IP {new_ip} for {cam_key}; "
+                        f"keeping recovered {prev_ip}"
+                    )
+                elif decision == "unknown":
+                    print(
+                        f"[Camera Manager] IP for {cam_key} differs from saved "
+                        f"({prev_ip} -> {new_ip}); using backend IP, MAC kept for rediscovery"
+                    )
                 self.cameras[camera.camera_id] = camera
                 print(f"[Camera Manager] Mapped backend camera: id={camera.camera_id}, name={camera.name}, ip={camera.ip_address}, mac={getattr(camera, 'mac_address', None) or '-'}")
             except Exception as e:
@@ -548,6 +589,12 @@ class CameraManager:
         changed = list(getattr(self, "_ip_changed_camera_ids", []) or [])
         self._ip_changed_camera_ids = []
         return changed
+
+    def consume_kept_recovered_ips(self) -> List[tuple[str, str, str]]:
+        """(camera_id, backend_ip, recovered_ip) kept on the last load against a stale backend IP."""
+        kept = list(getattr(self, "_kept_recovered_ips", []) or [])
+        self._kept_recovered_ips = []
+        return kept
 
     def resolve_connectivity(self, *, lan_scan: bool = False) -> List[tuple[str, str, str]]:
         """Align RTSP host for all enabled cameras (shared with streaming-agent).

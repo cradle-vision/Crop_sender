@@ -16,12 +16,24 @@ try:
     HAS_REQUESTS = True
 except ImportError:
     HAS_REQUESTS = False
+_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 try:
     from dotenv import load_dotenv
-    _root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     load_dotenv(os.path.join(_root, ".env"))
 except ImportError:
     pass
+# Managed deployment (compose sets AGENT_ENV_PATH): a restart after remote apply_env keeps the
+# environment the container was created with, so the file is the newer source for managed keys.
+# Must run before the sender modules below read their settings at import time.
+if os.getenv("AGENT_ENV_PATH"):
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+    try:
+        from agent_control.env_file import load_managed_env
+
+        load_managed_env(os.environ["AGENT_ENV_PATH"])
+    except Exception as _exc:  # config stays as the container was created
+        print(f"[ENV] Could not reload managed keys from {os.environ['AGENT_ENV_PATH']}: {_exc}")
 from snapshot_capture_agent import SnapshotCaptureAgent
 from kafka_sender_agent import KafkaSenderAgent
 from camera_manager import CameraManager
@@ -490,6 +502,14 @@ class MainAgent:
             self._recovered_ip.pop(camera_id, None)
             self._network_conflict_cams.pop(str(camera_id), None)
             self._mac_scan_last.pop(camera_id, None)
+        for camera_id, backend_ip, recovered_ip in self.camera_manager.consume_kept_recovered_ips():
+            # Backend still reports the pre-recovery IP: capture stays on ours, tell it again.
+            self._recovered_ip[camera_id] = recovered_ip
+            camera = self.camera_manager.get_camera(camera_id)
+            if camera:
+                self._post_camera_network(
+                    camera, reason="mac_rediscovery_repeat", previous_ip=backend_ip
+                )
         resolved = self.camera_manager.resolve_connectivity(lan_scan=False)
         if resolved:
             print(
@@ -520,9 +540,7 @@ class MainAgent:
         cameras_config = _env("CAMERAS_CONFIG_PATH") or "cameras.yaml"
         cameras_config = self._resolve_path(cameras_config)
         backend_timeout = _env_float("BACKEND_CAMERAS_TIMEOUT", 10.0)
-        if self._load_cameras_from_backend(cameras_config, backend_timeout):
-            self._reapply_recovered_ips()
-        else:
+        if not self._load_cameras_from_backend(cameras_config, backend_timeout):
             self.camera_manager.config_file = cameras_config
             self.camera_manager.reload()
             print(f"[Main Agent] reload_cameras: {len(self.camera_manager.cameras)} camera(s) from file")
@@ -909,24 +927,6 @@ class MainAgent:
             )
             self._sync_capture_agents()
             self._post_camera_network(camera, reason="mac_rediscovery", previous_ip=old_ip)
-
-    def _reapply_recovered_ips(self) -> None:
-        for camera_id, new_ip in list(self._recovered_ip.items()):
-            camera = self.camera_manager.get_camera(camera_id)
-            if not camera:
-                continue
-            if (camera.ip_address or "").strip() == new_ip:
-                continue
-            old_ip = camera.ip_address
-            print(
-                f"[Main Agent] Backend still has old IP for camera {camera_id}; "
-                f"keeping recovered {new_ip}"
-            )
-            self.camera_manager.apply_discovered_ip(
-                camera_id, new_ip, getattr(camera, "mac_address", None)
-            )
-            self.camera_manager.save_cameras()
-            self._post_camera_network(camera, reason="mac_rediscovery_repeat", previous_ip=old_ip)
 
     def _camera_health_items(self) -> list:
         items = []

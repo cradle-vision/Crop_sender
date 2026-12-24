@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 
+from agent_control.env_file import load_managed_env
 from agent_control.ws_owner import claim_ws_owner, refresh_ws_owner, release_ws_owner
 from streaming_agent.config import load_config
 from streaming_agent.mediamtx_client import MediaMTXClient
@@ -95,6 +96,15 @@ def main(argv: list[str] | None = None) -> None:
         help="Path to streaming-agent.yaml (default: STREAMING_AGENT_CONFIG or config/streaming-agent.yaml)",
     )
     args = p.parse_args(argv)
+    # A restart after remote apply_env keeps the environment the container was created with;
+    # the env file is the newer source for managed keys (compose sets AGENT_ENV_PATH).
+    env_path = os.getenv("AGENT_ENV_PATH")
+    if env_path:
+        try:
+            applied = load_managed_env(env_path)
+            logger.info("Reloaded %d managed env keys from %s", len(applied), env_path)
+        except Exception:
+            logger.exception("Could not reload managed env keys from %s", env_path)
     try:
         asyncio.run(_run_async(args.config))
     except KeyboardInterrupt:
