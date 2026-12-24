@@ -86,6 +86,39 @@ _all_sessions: list["_PersistentDetector"] = []
 _all_sessions_lock = threading.Lock()
 _persistent_logged = False
 
+# Frames in flight: detector -> monotonic deadline. Reading the answer and writing the frame are
+# blocking pipe calls, so a deadline checked between them never fires on a detector that went
+# silent. The watchdog kills the process instead, which makes both calls return at once.
+_watch_lock = threading.Lock()
+_watched: dict = {}
+_watchdog_started = False
+
+
+def _watchdog_loop() -> None:
+    while True:
+        time.sleep(max(0.05, min(1.0, _TIMEOUT_SEC / 4.0)))
+        now = time.monotonic()
+        with _watch_lock:
+            overdue = [det for det, deadline in _watched.items() if now >= deadline]
+            for det in overdue:
+                del _watched[det]
+        for det in overdue:
+            det.cut_off()
+
+
+def _watch(detector: "_PersistentDetector") -> None:
+    global _watchdog_started
+    with _watch_lock:
+        _watched[detector] = time.monotonic() + _TIMEOUT_SEC
+        if not _watchdog_started:
+            _watchdog_started = True
+            threading.Thread(target=_watchdog_loop, name="detector-watchdog", daemon=True).start()
+
+
+def _unwatch(detector: "_PersistentDetector") -> None:
+    with _watch_lock:
+        _watched.pop(detector, None)
+
 
 def _supports_stdin_bgr(binary: Path, lib_dir: Optional[Path]) -> bool:
     global _STDIN_MODE_ERROR
@@ -201,6 +234,19 @@ class _PersistentDetector:
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
         self._lock = threading.Lock()
+        self._timed_out = False
+
+    def cut_off(self) -> None:
+        """Called by the watchdog: the frame in flight ran out of time."""
+        self._timed_out = True
+        print(
+            f"[PersonDetector] person_detect timeout after {_TIMEOUT_SEC}s "
+            f"for frame {self.w}x{self.h}; killing detect_main (a new one starts on the next frame)"
+        )
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
 
     def _drain_stderr(self) -> None:
         try:
@@ -247,35 +293,45 @@ class _PersistentDetector:
         if len(payload) != expected:
             return []
         with self._lock:
+            self._timed_out = False
+            _watch(self)
             try:
-                assert self.proc.stdin is not None
-                assert self.proc.stdout is not None
-                self.proc.stdin.write(payload)
-                self.proc.stdin.flush()
-            except BrokenPipeError:
-                return None
-            deadline = time.monotonic() + _TIMEOUT_SEC
-            lines: list[str] = []
-            while time.monotonic() < deadline:
-                if self.proc.poll() is not None:
-                    err = self._stderr_tail()
-                    if err:
-                        print(f"[PersonDetector] detect_main exited: {err[:500]}")
-                    return None
-                line = self.proc.stdout.readline()
-                if not line:
-                    return None
-                text = line.decode("utf-8", errors="replace").strip()
-                if text == _FRAME_END:
-                    return _parse_rects("\n".join(lines), self.w, self.h, self.conf_threshold)
-                if text:
-                    lines.append(text)
-            print(
-                f"[PersonDetector] person_detect timeout after {_TIMEOUT_SEC}s "
-                f"for frame {self.w}x{self.h} (persistent worker)"
-            )
-            self.close()
+                return self._exchange(payload)
+            finally:
+                _unwatch(self)
+
+    def _exchange(self, payload: bytes) -> Optional[List[Tuple[int, int, int, int]]]:
+        """Send one frame and read its answer. The watchdog ends a call that blocks too long."""
+        try:
+            assert self.proc.stdin is not None
+            assert self.proc.stdout is not None
+            self.proc.stdin.write(payload)
+            self.proc.stdin.flush()
+        except OSError:  # BrokenPipeError included: the process died or was cut off
             return None
+        deadline = time.monotonic() + _TIMEOUT_SEC
+        lines: list[str] = []
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                err = self._stderr_tail()
+                if err and not self._timed_out:
+                    print(f"[PersonDetector] detect_main exited: {err[:500]}")
+                return None
+            line = self.proc.stdout.readline()
+            if not line:
+                return None
+            text = line.decode("utf-8", errors="replace").strip()
+            if text == _FRAME_END:
+                return _parse_rects("\n".join(lines), self.w, self.h, self.conf_threshold)
+            if text:
+                lines.append(text)
+        # Still talking but never finished the frame.
+        print(
+            f"[PersonDetector] person_detect timeout after {_TIMEOUT_SEC}s "
+            f"for frame {self.w}x{self.h} (persistent worker)"
+        )
+        self.close()
+        return None
 
 
 def _close_all_sessions() -> None:

@@ -256,6 +256,8 @@ class MainAgent:
         # Decode/sample rate: FFmpeg fps= filter from DEFAULT_FPS in .env (per-store). 0 = unlimited.
         self.capture_fps = max(0.0, _env_float("DEFAULT_FPS", 3.0))
         self.processing_queue_max = _env_int("PROCESSING_QUEUE_MAX", 500, 1, 500)
+        # Per camera. The frame count above does not bound memory: 500 x 1080p BGR is 3.1 GB.
+        self.processing_queue_max_mb = _env_int("PROCESSING_QUEUE_MAX_MB", 256, 0, 4096)
         self.face_filter = YunetFilter(self._send_crop)
         self.face_filter.start()
         self.processing_workers = _env_int("PROCESSING_WORKERS", 3, 1, 16)
@@ -263,6 +265,7 @@ class MainAgent:
             f"[Main Agent] DEFAULT_FPS={self.capture_fps} "
             f"(FFmpeg fps filter; 0 = unlimited), "
             f"PROCESSING_QUEUE_MAX={self.processing_queue_max}, "
+            f"PROCESSING_QUEUE_MAX_MB={self.processing_queue_max_mb}, "
             f"PROCESSING_WORKERS={self.processing_workers}"
         )
         if self._sender_debug:
@@ -574,6 +577,7 @@ class MainAgent:
             camera_type=_capture_transport_type(camera.type, source),
             processing_queue_max=self.processing_queue_max,
             processing_workers=self.processing_workers,
+            processing_queue_max_mb=self.processing_queue_max_mb,
         )
 
     def _start_capture_agent(self, camera_id: str, capture_agent: "SnapshotCaptureAgent") -> None:
