@@ -1,8 +1,10 @@
+import functools
 import yaml
 import os
 import json
 import ssl
 import subprocess
+import threading
 import urllib.request
 import urllib.parse
 from typing import List, Dict, Optional, Union, Set
@@ -50,6 +52,23 @@ class CameraInfo:
     exclude_zones_active: Optional[bool] = None
 
 
+# ROI state arrives on its own channel (roi-sync / control WS). The camera list may leave these
+# fields out, and "left out" must not be read as "cleared".
+_ROI_FIELDS = (
+    "line_x1", "line_y1", "line_x2", "line_y2", "inside_x", "inside_y", "line_active",
+    "roi_updated_at", "exclude_zones", "exclude_zones_active",
+)
+
+
+def _locked(method):
+    """Run a CameraManager method while holding its lock."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 def backend_ip_decision(effective_ip: str, last_backend_ip: Optional[str], backend_ip: str) -> str:
     """Who owns the camera IP after a backend reload.
 
@@ -79,27 +98,32 @@ class CameraManager:
         """
         self.config_file = config_file
         self.auto_save = auto_save
+        # Writers (reload, ROI sync, MAC recovery, save) run on different threads and take this
+        # lock. Frame threads read without it: self.cameras is only ever replaced as a whole.
+        self.lock = threading.RLock()
         self.cameras: Dict[str, CameraInfo] = {}
         self._ip_changed_camera_ids: List[str] = []
         self._kept_recovered_ips: List[tuple[str, str, str]] = []
         if config_file and os.path.exists(config_file) and not os.path.isdir(config_file):
             self.load_cameras()
     
+    @_locked
     def load_cameras_from_data(self, data: dict) -> None:
         """Load cameras from dict (same structure as YAML or API: { 'cameras': [ {...}, ... ] })."""
         try:
             from camera_net import replace_host_in_url
         except ImportError:
             from sender.camera_net import replace_host_in_url  # type: ignore
+        previous_cameras = dict(self.cameras)
         previous_state = {
             cid: (
                 str(getattr(cam, "ip_address", None) or "").strip(),
                 getattr(cam, "mac_address", None),
                 getattr(cam, "backend_ip_address", None),
             )
-            for cid, cam in self.cameras.items()
+            for cid, cam in previous_cameras.items()
         }
-        self.cameras = {}
+        loaded: Dict[str, CameraInfo] = {}
         self._ip_changed_camera_ids: List[str] = []
         self._kept_recovered_ips: List[tuple[str, str, str]] = []
         cameras_list = data.get('cameras')
@@ -309,6 +333,11 @@ class CameraManager:
             if not filtered.get('name'):
                 filtered['name'] = filtered.get('camera_id') or 'camera'
             cam_key = str(filtered.get("camera_id"))
+            previous_camera = previous_cameras.get(cam_key)
+            if previous_camera is not None:
+                for roi_field in _ROI_FIELDS:
+                    if filtered.get(roi_field) is None:
+                        filtered[roi_field] = getattr(previous_camera, roi_field, None)
             prev_ip, prev_mac, prev_backend_ip = previous_state.get(cam_key, ("", None, None))
             new_ip = str(filtered.get("ip_address") or "").strip()
             filtered["backend_ip_address"] = new_ip or None
@@ -340,10 +369,11 @@ class CameraManager:
                         f"[Camera Manager] IP for {cam_key} differs from saved "
                         f"({prev_ip} -> {new_ip}); using backend IP, MAC kept for rediscovery"
                     )
-                self.cameras[camera.camera_id] = camera
+                loaded[camera.camera_id] = camera
                 print(f"[Camera Manager] Mapped backend camera: id={camera.camera_id}, name={camera.name}, ip={camera.ip_address}, mac={getattr(camera, 'mac_address', None) or '-'}")
             except Exception as e:
                 print(f"[Camera Manager] Skip camera {cam_data.get('camera_id', '?')}: {e}")
+        self.cameras = loaded
         if len(self.cameras) == 0 and cameras_list:
             first = cameras_list[0] if cameras_list and isinstance(cameras_list[0], dict) else None
             print(f"[Camera Manager] Backend returned 0 cameras after mapping. Top-level keys: {list(data.keys())}")
@@ -467,6 +497,7 @@ class CameraManager:
         else:
             raise RuntimeError("No cameras config file to reload")
 
+    @_locked
     def load_cameras(self):
         """Load cameras from config file. If path is a directory (e.g. Docker mount), use ../config/cameras.yaml."""
         if not self.config_file:
@@ -487,6 +518,7 @@ class CameraManager:
             with open(load_path, 'r', encoding='utf-8') as f:
                 data = yaml.safe_load(f) or {}
             cameras_list = data.get('cameras', [])
+            loaded = dict(self.cameras)
             for cam_data in cameras_list:
                 if 'camera_id' in cam_data:
                     camera_id = str(cam_data['camera_id'])
@@ -495,12 +527,14 @@ class CameraManager:
                         continue
                     cam_data['camera_id'] = camera_id
                 camera = CameraInfo(**cam_data)
-                self.cameras[camera.camera_id] = camera
+                loaded[camera.camera_id] = camera
+            self.cameras = loaded
             print(f"[Camera Manager] Loaded {len(self.cameras)} cameras from {load_path}")
         except Exception as e:
             print(f"[Camera Manager] Config load error: {e}")
             self.cameras = {}
     
+    @_locked
     def save_cameras(self):
         """Save cameras to config file. If path is a directory, save to ../config/cameras.yaml."""
         try:
@@ -523,6 +557,7 @@ class CameraManager:
             print(f"[Camera Manager] Save error: {e}")
             return False
     
+    @_locked
     def add_camera(self, camera: CameraInfo) -> bool:
         """
         Add camera
@@ -545,6 +580,7 @@ class CameraManager:
         
         return True
     
+    @_locked
     def remove_camera(self, camera_id: str) -> bool:
         """Remove camera"""
         if camera_id in self.cameras:
@@ -569,6 +605,7 @@ class CameraManager:
         """Get list of enabled cameras"""
         return [cam for cam in self.cameras.values() if cam.enabled]
     
+    @_locked
     def update_camera(self, camera_id: str, **kwargs) -> bool:
         """Update camera parameters"""
         if camera_id not in self.cameras:
@@ -639,6 +676,7 @@ class CameraManager:
                 skip_ips.add(new_ip)
         return updated
 
+    @_locked
     def apply_discovered_ip(self, camera_id: str, new_ip: str, mac_address: Optional[str] = None) -> bool:
         """Rewrite local RTSP/HTTP source after MAC-based IP rediscovery."""
         camera = self.cameras.get(camera_id)
@@ -667,6 +705,7 @@ class CameraManager:
         )
         return True
 
+    @_locked
     def apply_roi_sync(
         self,
         camera_id: str,
