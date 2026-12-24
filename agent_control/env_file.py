@@ -31,6 +31,10 @@ ALLOWED_ENV_KEYS: Set[str] = {
     "GHCR_USERNAME",
 }
 
+# Describe the image the container was created from. A restart cannot change the image,
+# so a running process must keep the values it was created with.
+IMAGE_PIN_ENV_KEYS: Set[str] = {"AGENT_VERSION", "AGENT_IMAGE"}
+
 SECRET_ENV_KEYS: Set[str] = {
     "BACKEND_CAMERAS_PASSWORD",
     "BACKEND_CAMERAS_TOKEN",
@@ -68,13 +72,51 @@ def read_env_file(path: str) -> Dict[str, str]:
             match = _LINE_RE.match(line)
             if not match:
                 continue
-            key, value = match.group(1), match.group(2)
-            if (value.startswith('"') and value.endswith('"')) or (
-                value.startswith("'") and value.endswith("'")
-            ):
-                value = value[1:-1]
-            result[key] = value
+            result[match.group(1)] = _parse_value(match.group(2))
     return result
+
+
+def _parse_value(raw: str) -> str:
+    """Inverse of _quote. Reads a value the way docker compose reads an env_file line."""
+    value = raw.strip()
+    if value.startswith('"'):
+        out: list[str] = []
+        i = 1
+        while i < len(value):
+            ch = value[i]
+            if ch == "\\" and i + 1 < len(value) and value[i + 1] in ("\\", '"'):
+                out.append(value[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                return "".join(out)
+            out.append(ch)
+            i += 1
+        return value
+    if value.startswith("'"):
+        end = value.find("'", 1)
+        return value[1:end] if end > 0 else value
+    comment = re.search(r"\s+#", value)
+    if comment:
+        value = value[: comment.start()]
+    return value
+
+
+def load_managed_env(path: str, environ: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Copy remotely managed keys from the env file into the process environment.
+
+    A container restart keeps the environment it was created with, so after apply_env
+    the file is newer than os.environ. Call this once at startup, before config is read.
+    """
+    target = os.environ if environ is None else environ
+    applied = {
+        key: value
+        for key, value in filter_allowed_env(read_env_file(path)).items()
+        if key not in IMAGE_PIN_ENV_KEYS
+    }
+    for key, value in applied.items():
+        target[key] = value
+    return applied
 
 
 def _render_env_content(
@@ -94,7 +136,10 @@ def _render_env_content(
                 continue
             key = match.group(1)
             if key in env:
-                lines.append(f"{key}={_quote(env[key])}\n")
+                if _parse_value(match.group(2)) == env[key]:
+                    lines.append(line if line.endswith("\n") else line + "\n")
+                else:
+                    lines.append(f"{key}={_quote(env[key])}\n")
                 written.add(key)
             else:
                 lines.append(line if line.endswith("\n") else line + "\n")

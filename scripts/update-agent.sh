@@ -29,20 +29,26 @@ if [[ -z "$IMAGE" ]]; then
   IMAGE="${IMAGE:-${REPO}:${VERSION}}"
 fi
 
+# Rewrites the file in place. Inside the agent container .env is a single-file bind mount,
+# which cannot be replaced by rename (sed -i fails with "Device or resource busy").
+_set_env_val() {
+  local key="$1" value="$2" tmp
+  tmp="$(mktemp)"
+  ENV_KEY="$key" ENV_VAL="$value" awk '
+    BEGIN { key = ENVIRON["ENV_KEY"]; val = ENVIRON["ENV_VAL"] }
+    index($0, key "=") == 1 { if (!done) print key "=" val; done = 1; next }
+    { print }
+    END { if (!done) print key "=" val }
+  ' "$ENV_FILE" > "$tmp"
+  cat "$tmp" > "$ENV_FILE"
+  rm -f "$tmp"
+}
+
 touch "$ENV_FILE"
-if grep -q '^AGENT_VERSION=' "$ENV_FILE" 2>/dev/null; then
-  sed -i.bak "s|^AGENT_VERSION=.*|AGENT_VERSION=${VERSION}|" "$ENV_FILE"
-else
-  echo "AGENT_VERSION=${VERSION}" >> "$ENV_FILE"
-fi
+_set_env_val AGENT_VERSION "$VERSION"
 if [[ -n "$IMAGE" ]]; then
-  if grep -q '^AGENT_IMAGE=' "$ENV_FILE" 2>/dev/null; then
-    sed -i.bak "s|^AGENT_IMAGE=.*|AGENT_IMAGE=${IMAGE}|" "$ENV_FILE"
-  else
-    echo "AGENT_IMAGE=${IMAGE}" >> "$ENV_FILE"
-  fi
+  _set_env_val AGENT_IMAGE "$IMAGE"
 fi
-rm -f "${ENV_FILE}.bak"
 
 # Private GHCR: one org pull token (read:packages). Set via apply_env — not per-agent login.
 _load_env_val() {

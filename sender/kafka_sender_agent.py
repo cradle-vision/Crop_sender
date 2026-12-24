@@ -26,6 +26,12 @@ except ImportError:
     HAS_MINIO = False
     urllib3 = None  # type: ignore[assignment,misc]
 
+# Spilled JPEGs without a queue entry are tolerated up to this count before the byte limit
+# goes looking for them (finding them means reading every queued record).
+_UNQUEUED_SPILL_SLACK = 16
+# A JPEG younger than this may belong to a crop that another thread is about to queue.
+_UNQUEUED_SPILL_MIN_AGE_SEC = 120.0
+
 
 class KafkaSenderAgent:
     """Agent: crop → JPEG encode → MinIO.put_object() → Kafka.send(metadata + object_key).
@@ -436,37 +442,112 @@ class KafkaSenderAgent:
         )
         return any(n in msg for n in needles)
 
-    def _drop_oldest_buffered(self) -> None:
+    @staticmethod
+    def _remove_spill_file(local_path: str) -> int:
+        """Delete a spilled JPEG and its .meta.json; return the bytes freed."""
+        freed = 0
+        for path in (local_path, local_path + ".meta.json"):
+            try:
+                size = os.path.getsize(path)
+                os.remove(path)
+                freed += size
+            except OSError:
+                pass
+        return freed
+
+    def _drop_oldest_buffered(self, reason: str) -> Optional[int]:
+        """Drop the oldest queued crop together with its spilled JPEG.
+
+        Returns the bytes freed, or None when nothing could be dropped."""
         files = self._list_buffer_files()
         if not files:
-            return
+            return None
         oldest = files[0]
         visitor_ts = None
+        local_path = None
         try:
             with open(oldest, encoding="utf-8") as f:
                 record = json.load(f)
-            visitor_ts = record.get("payload", {}).get("timestamp")
+            payload = record.get("payload", {})
+            visitor_ts = payload.get("timestamp")
+            if payload.get("local_spill"):
+                local_path = payload.get("local_path")
         except Exception:
             pass
         try:
+            freed = os.path.getsize(oldest)
             os.remove(oldest)
         except OSError as e:
             print(f"[Kafka Sender Agent] Failed to drop oldest buffer file: {e}")
-            return
+            return None
+        if local_path:
+            # The JPEG is what takes the space; left behind it would never reach Kafka anyway.
+            freed += self._remove_spill_file(str(local_path))
         print(
-            f"[Kafka Sender Agent] Buffer full ({self._buffer_max_items}); "
+            f"[Kafka Sender Agent] {reason}; "
             f"dropped oldest queued crop (visitor_ts={visitor_ts}) — storing newest instead"
         )
+        return freed
+
+    def _drop_unqueued_spill(self, need: int, keep_path: Optional[str]) -> int:
+        """Delete the oldest spilled JPEGs no queue entry points to; return the bytes freed."""
+        queued = self._buffered_spill_paths()
+        keep = os.path.normpath(keep_path) if keep_path else None
+        cutoff = time.time() - _UNQUEUED_SPILL_MIN_AGE_SEC
+        candidates = []
+        for root, _dirs, files in os.walk(self._local_spill_dir):
+            for name in files:
+                if not name.endswith(".jpg"):
+                    continue
+                path = os.path.normpath(os.path.join(root, name))
+                if path == keep or path in queued:
+                    continue
+                try:
+                    if os.path.getmtime(path) > cutoff:
+                        continue  # may belong to a crop another thread is about to queue
+                except OSError:
+                    continue
+                candidates.append(path)
+        candidates.sort(key=os.path.basename)  # file names start with the capture time in ms
+        freed = 0
+        dropped = 0
+        for path in candidates:
+            if freed > need:
+                break
+            freed += self._remove_spill_file(path)
+            dropped += 1
+        if dropped:
+            print(
+                f"[Kafka Sender Agent] Buffer over {self._buffer_max_bytes} bytes; "
+                f"dropped {dropped} spilled JPEG(s) that had no queue entry"
+            )
+        return freed
+
+    def _enforce_buffer_byte_limit(self, incoming_path: Optional[str]) -> None:
+        """Free space until buffer + spill fit under buffer_max_bytes."""
+        excess = self._buffer_bytes() - self._buffer_max_bytes
+        if excess < 0:
+            return
+        # Dropping queued crops cannot free JPEGs the queue does not point to, so those go first.
+        if self._spill_jpg_count() > self._buffer_count() + _UNQUEUED_SPILL_SLACK:
+            excess -= self._drop_unqueued_spill(excess, incoming_path)
+        while excess >= 0:
+            freed = self._drop_oldest_buffered(f"Buffer over {self._buffer_max_bytes} bytes")
+            if freed is None:
+                break
+            excess -= freed
 
     def _enqueue_buffer(self, payload: dict, camera_key: str) -> bool:
         if not self._buffer_enabled:
             return False
         with self._buffer_lock:
             while self._buffer_count() >= self._buffer_max_items:
-                self._drop_oldest_buffered()
+                if self._drop_oldest_buffered(f"Buffer full ({self._buffer_max_items})") is None:
+                    break
             if self._buffer_max_bytes:
-                while self._buffer_bytes() >= self._buffer_max_bytes and self._buffer_count() > 0:
-                    self._drop_oldest_buffered()
+                self._enforce_buffer_byte_limit(
+                    payload.get("local_path") if payload.get("local_spill") else None
+                )
 
             seq = self._next_buffer_seq()
             filename = f"{seq:012d}_{uuid.uuid4().hex[:8]}.json"

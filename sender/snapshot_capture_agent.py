@@ -34,6 +34,12 @@ _DEFAULT_RECONNECT_SEC = 3.0
 _DEFAULT_FFPROBE_TIMEOUT_SEC = 8.0
 _DEFAULT_WATCHDOG_SEC = 90.0
 _OFFLINE_LOG_INTERVAL_SEC = 60.0
+_MAX_FFPROBE_TIMEOUT_SEC = 30.0
+# Stream codec (ffprobe codec_name) -> Quick Sync decoder. Anything else is decoded in software.
+_QSV_DECODERS = {"h264": "h264_qsv", "hevc": "hevc_qsv"}
+# GPU connections in a row that gave no frame although the probe had just succeeded.
+_HW_NO_FRAME_LIMIT = 3
+_DEFAULT_HWACCEL_RETRY_SEC = 600.0
 
 
 def _vaapi_device_from_env() -> Optional[str]:
@@ -148,6 +154,10 @@ def _rtsp_socket_timeout_args(timeout_us: int) -> list[str]:
     return [_rtsp_timeout_cli_flag, str(timeout_us)]
 
 
+class _StreamProbeFailed(Exception):
+    """ffprobe could not describe the stream, so no connection is opened."""
+
+
 class SnapshotCaptureAgent:
     """Agent for capturing snapshots from camera."""
 
@@ -197,7 +207,13 @@ class SnapshotCaptureAgent:
         self.last_frame_unix = 0.0
         self._last_offline_log = 0.0
         self._last_frame_at = time.monotonic()
+        # What the current connection was opened with; set from ffprobe on every connect.
         self._last_good_resolution: Tuple[int, int] = (0, 0)
+        self._conn_hw_decoder: Optional[str] = None
+        self._probe_failures = 0
+        self._hw_no_frame_streak = 0
+        self._hw_retry_at = 0.0
+        self._hw_retry_sec = max(0.0, _env_float("CAPTURE_HWACCEL_RETRY_SEC", _DEFAULT_HWACCEL_RETRY_SEC))
         self._reconnect_attempts = 0
         watchdog = _env_float("CAPTURE_WATCHDOG_SEC", _DEFAULT_WATCHDOG_SEC)
         self._watchdog_sec = max(30.0, watchdog) if watchdog > 0 else 0.0
@@ -245,10 +261,9 @@ class SnapshotCaptureAgent:
                 thread.start()
                 self.processing_threads.append(thread)
         if self.fps > 0:
-            pix = "nv12" if self._raw_is_nv12() else "bgr24"
             print(
                 f"[Capture Agent {self.camera_id}] Capture started "
-                f"(FFmpeg fps filter: {self.fps}, pix_fmt={pix})"
+                f"(FFmpeg fps filter: {self.fps}; decoder is chosen per connection)"
             )
         else:
             print(f"[Capture Agent {self.camera_id}] Capture started (full decode rate; high CPU/bandwidth)")
@@ -280,11 +295,17 @@ class SnapshotCaptureAgent:
     def _rtsp_input_opts(self) -> list[str]:
         return ["-rtsp_transport", "tcp"] + _rtsp_socket_timeout_args(self._rtsp_timeout_us)
 
-    def _probe_resolution(self) -> tuple[int, int]:
+    def _probe_timeout_sec(self) -> float:
+        """A camera that answers slowly gets more time on each failed try, up to a cap."""
+        grown = self._ffprobe_timeout_sec * (1.0 + 0.5 * self._probe_failures)
+        return min(max(self._ffprobe_timeout_sec, _MAX_FFPROBE_TIMEOUT_SEC), grown)
+
+    def _probe_stream(self) -> tuple[int, int, str]:
+        """(width, height, codec_name) of the video stream, or (0, 0, "") when it is not known."""
         inp = self._input_for_ffmpeg or str(self.source)
         cmd = [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0",
+            "-show_entries", "stream=codec_name,width,height", "-of", "default=nw=1",
         ]
         if self.camera_type == "rtsp":
             cmd += self._rtsp_input_opts() + [inp]
@@ -292,31 +313,41 @@ class SnapshotCaptureAgent:
             cmd.append(inp)
         try:
             out = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=self._ffprobe_timeout_sec, check=False
+                cmd, capture_output=True, text=True, timeout=self._probe_timeout_sec(), check=False
             )
             if out.returncode != 0:
-                return 0, 0
-            text = (out.stdout or "").strip()
-            if "x" not in text:
-                return 0, 0
-            w_s, h_s = text.split("x", 1)
-            w, h = int(w_s), int(h_s)
+                return 0, 0, ""
+            fields: dict[str, str] = {}
+            for line in (out.stdout or "").splitlines():
+                key, sep, value = line.strip().partition("=")
+                if sep and key not in fields:
+                    fields[key] = value.strip()
+            w, h = int(fields.get("width", "0")), int(fields.get("height", "0"))
             if w > 0 and h > 0:
-                return w, h
+                return w, h, fields.get("codec_name", "").lower()
         except Exception:
-            return 0, 0
-        return 0, 0
+            return 0, 0, ""
+        return 0, 0, ""
+
+    def _select_hw_decoder(self, codec: str, width: int, height: int) -> Optional[str]:
+        """Quick Sync decoder for this stream, or None for software decode."""
+        if not self._vaapi_device or self._vaapi_failed:
+            return None
+        if time.monotonic() < self._hw_retry_at:
+            return None
+        if width % 2 or height % 2:
+            return None  # NV12 output needs even sizes
+        return _QSV_DECODERS.get(codec)
 
     def _ffmpeg_hwaccel_args(self) -> list[str]:
         """Intel Quick Sync. VAAPI on ffmpeg 7 aborts the N150 decoder after one bad frame."""
-        device = self._vaapi_device
-        if not device or self._vaapi_failed:
+        if not self._conn_hw_decoder:
             return []
         return [
             "-hwaccel", "qsv",
-            "-qsv_device", device,
+            "-qsv_device", self._vaapi_device,
             "-hwaccel_output_format", "qsv",
-            "-c:v", "h264_qsv",
+            "-c:v", self._conn_hw_decoder,
         ]
 
     def _ffmpeg_decode_prefix(self) -> list[str]:
@@ -347,14 +378,7 @@ class SnapshotCaptureAgent:
 
     def _raw_is_nv12(self) -> bool:
         """GPU decode stays NV12. Software decode still sends BGR."""
-        if not self._ffmpeg_hwaccel_args():
-            return False
-        w, h = self._last_good_resolution
-        if w <= 0 or h <= 0:
-            w, h = self.width, self.height
-        if w <= 0 or h <= 0:
-            return True
-        return w % 2 == 0 and h % 2 == 0
+        return bool(self._conn_hw_decoder)
 
     def _offer_processing(self, item: Tuple[float, np.ndarray]) -> None:
         """Enqueue for the worker; drop oldest pending frames if queue is full."""
@@ -487,18 +511,55 @@ class SnapshotCaptureAgent:
             print(f"[Capture Agent {self.camera_id}] {reason}")
 
     def _resolve_frame_size(self) -> Tuple[int, int, int]:
-        w, h = self._last_good_resolution
+        """Probe the stream and fix size and decoder for this connection.
+
+        Raw video has no frame boundaries, so a guessed size would cut the byte stream into
+        garbage frames that still look like a healthy camera. Without a probe: (0, 0, 0).
+        """
+        w, h, codec = self._probe_stream()
         if w <= 0 or h <= 0:
-            w, h = self._probe_resolution()
-            if w > 0 and h > 0:
-                self._last_good_resolution = (w, h)
-        if w <= 0 or h <= 0:
-            w, h = self.width, self.height
-            if not self._stream_healthy:
-                self._log_offline_periodic()
-        if self._raw_is_nv12():
+            self._probe_failures = min(self._probe_failures + 1, 8)
+            self._conn_hw_decoder = None
+            return 0, 0, 0
+        self._probe_failures = 0
+        decoder = self._select_hw_decoder(codec, w, h)
+        if (w, h) != self._last_good_resolution or decoder != self._conn_hw_decoder:
+            print(
+                f"[Capture Agent {self.camera_id}] Stream {codec or '?'} {w}x{h}, "
+                f"decode={decoder or 'software'}"
+            )
+        self._last_good_resolution = (w, h)
+        self._conn_hw_decoder = decoder
+        if decoder:
             return w, h, w * h * 3 // 2
         return w, h, w * h * 3
+
+    def _note_hw_connection_result(self, got_frame: bool, stderr_tail: str) -> None:
+        """Decide whether this camera keeps using the GPU decoder after a connection ended."""
+        if got_frame:
+            self._hw_no_frame_streak = 0
+            return
+        if _stderr_is_hwaccel_failure(stderr_tail):
+            self._vaapi_failed = True
+            print(
+                f"[Capture Agent {self.camera_id}] Quick Sync device is not usable; "
+                "using software decode"
+            )
+            return
+        # The probe succeeded seconds ago, so the camera was reachable and the decoder is suspect.
+        self._hw_no_frame_streak += 1
+        if self._hw_no_frame_streak >= _HW_NO_FRAME_LIMIT:
+            self._hw_no_frame_streak = 0
+            if self._hw_retry_sec > 0:
+                self._hw_retry_at = time.monotonic() + self._hw_retry_sec
+                retry = f"retrying Quick Sync in {self._hw_retry_sec:.0f}s"
+            else:
+                self._vaapi_failed = True
+                retry = "Quick Sync stays off for this camera"
+            print(
+                f"[Capture Agent {self.camera_id}] {_HW_NO_FRAME_LIMIT} Quick Sync connections "
+                f"gave no frame; using software decode ({retry})"
+            )
 
     def _watchdog_loop(self) -> None:
         while self.is_running:
@@ -547,8 +608,12 @@ class SnapshotCaptureAgent:
                 f"(attempt {self._reconnect_attempts})"
             )
             got_frame = False
+            hw_used = False
             try:
                 w, h, frame_size = self._resolve_frame_size()
+                if frame_size <= 0:
+                    raise _StreamProbeFailed("stream probe failed (camera offline or not answering)")
+                hw_used = bool(self._conn_hw_decoder)
                 cmd = self._ffmpeg_decode_prefix() + self._ffmpeg_output_suffix()
                 proc_env = os.environ.copy()
                 if self._ffmpeg_hwaccel_args():
@@ -583,8 +648,6 @@ class SnapshotCaptureAgent:
                     if not self.is_running:
                         break
                     got_frame = True
-                    if self._last_good_resolution != (w, h):
-                        self._last_good_resolution = (w, h)
                     self._mark_stream_restored()
                     current_time = time.time()
                     self.last_frame_unix = current_time
@@ -598,6 +661,10 @@ class SnapshotCaptureAgent:
                 if self.is_running and not got_frame and not disconnect_reason:
                     code = self._ffmpeg_proc.poll() if self._ffmpeg_proc else None
                     disconnect_reason = f"ffmpeg exited (code={code})"
+            except _StreamProbeFailed as e:
+                disconnect_reason = str(e)
+                if not self._stream_healthy:
+                    self._log_offline_periodic()
             except Exception as e:
                 disconnect_reason = str(e)
                 print(f"[Capture Agent {self.camera_id}] Capture error: {e}")
@@ -615,17 +682,8 @@ class SnapshotCaptureAgent:
                     except Exception:
                         pass
                 self._stop_ffmpeg()
-                if (
-                    self.is_running
-                    and not got_frame
-                    and self._ffmpeg_hwaccel_args()
-                    and _stderr_is_hwaccel_failure(stderr_tail)
-                ):
-                    self._vaapi_failed = True
-                    print(
-                        f"[Capture Agent {self.camera_id}] Quick Sync decode failed; "
-                        "using software decode"
-                    )
+                if self.is_running and hw_used:
+                    self._note_hw_connection_result(got_frame, stderr_tail)
                 if self.is_running and disconnect_reason:
                     self._mark_stream_lost(disconnect_reason)
                     if stderr_tail and not self._stream_healthy:
