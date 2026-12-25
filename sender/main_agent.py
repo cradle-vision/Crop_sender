@@ -5,7 +5,7 @@ import signal
 import sys
 import threading
 from datetime import datetime, timezone
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
 from typing import Dict, Union, Optional
 
 import numpy as np
@@ -78,6 +78,21 @@ def _capture_transport_type(camera_type: str, source: Union[int, str, None]) -> 
     return "rtsp"
 
 
+# A rejected user token is asked for again at most this often, however many requests get a 401.
+_TOKEN_REFRESH_MIN_INTERVAL_SEC = 60.0
+# A snapshot upload rejected with nothing to log in with is tried again only this much later.
+_SNAPSHOT_AUTH_BACKOFF_SEC = 3600.0
+
+
+def _http_base_of(url: str) -> Optional[str]:
+    """scheme://host of url for HTTP calls. The agent WebSocket address (wss://) maps to https://."""
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme.lower(), parsed.scheme)
+    return f"{scheme}://{parsed.netloc}"
+
+
 def _env(key: str, default: str = "") -> str:
     v = os.getenv(key)
     return v.strip() if v else default
@@ -120,6 +135,10 @@ class MainAgent:
         self._debug_no_person_interval = max(2.0, _env_float("SENDER_DEBUG_NO_PERSON_INTERVAL_SEC", 15.0))
         self._debug_miss_state: Dict[str, dict] = {}
         self._backend_bearer_token = None
+        # True when the token comes from a username and password, so a new one can be asked for.
+        self._backend_token_refreshable = False
+        self._backend_token_refreshed_at = float("-inf")
+        self._backend_token_lock = threading.Lock()
         self.backend_snapshot_base_url = None
         self._roi_poll_interval = _env_float('ROI_POLL_INTERVAL_SEC', 0.0)
         self._roi_last_sync_at: Optional[str] = None
@@ -221,6 +240,7 @@ class MainAgent:
             'drain_backlog_before_live': _env_bool('KAFKA_DRAIN_BACKLOG_BEFORE_LIVE', True),
             'replay_minio_workers': _env_int('KAFKA_REPLAY_MINIO_WORKERS', 8, 1, 32),
             'replay_prefetch_ahead': _env_int('KAFKA_REPLAY_PREFETCH_AHEAD', 32, 1, 500),
+            'replay_kafka_batch': _env_int('KAFKA_REPLAY_KAFKA_BATCH', 20, 1, 500),
             'replay_minio_retries': _env_int('KAFKA_REPLAY_MINIO_RETRIES', 3, 1, 10),
         }
         print(
@@ -383,12 +403,59 @@ class MainAgent:
         if explicit:
             return explicit.rstrip("/")
         for candidate in (_env("BACKEND_CAMERAS_URL"), _env("STREAMING_BACKEND_URL"), _env("AGENT_BACKEND_URL")):
-            if not candidate:
-                continue
-            parsed = urlparse(candidate)
-            if parsed.scheme and parsed.netloc:
-                return f"{parsed.scheme}://{parsed.netloc}"
+            base = _http_base_of(candidate) if candidate else None
+            if base:
+                return base
         return "https://api.retailsolution.ai"
+
+    def _backend_token_url(self) -> str:
+        explicit = _env("BACKEND_TOKEN_URL")
+        if explicit:
+            return explicit
+        base = _http_base_of(_env("BACKEND_CAMERAS_URL")) or self._backend_api_base()
+        return f"{base}/token"
+
+    def _resolve_user_bearer_token(self, backend_timeout: float) -> Optional[str]:
+        """User token for roi-sync and the snapshot upload.
+
+        It is resolved from the credentials alone: the camera list may come from the agent API
+        with the agent key, and those two endpoints still need this one.
+        """
+        token = _env("BACKEND_CAMERAS_TOKEN")
+        username = _env("BACKEND_CAMERAS_USERNAME")
+        password = _env("BACKEND_CAMERAS_PASSWORD")
+        self._backend_token_refreshable = bool(not token and username and password)
+        if not token:
+            if username and password:
+                token = CameraManager.fetch_backend_token(
+                    self._backend_token_url(),
+                    username.strip(),
+                    password.strip(),
+                    timeout=backend_timeout,
+                    scope=_env("BACKEND_TOKEN_SCOPE") or "camera:read",
+                )
+        if token:
+            self._backend_bearer_token = str(token).strip()
+        return token or None
+
+    def _refresh_backend_bearer_token(self, rejected: Optional[str]) -> bool:
+        """After a 401: True when there is now a token other than the rejected one."""
+        with self._backend_token_lock:
+            current = self._backend_bearer_token
+            if current and current != rejected:
+                return True  # another thread has already got a new one
+            if not self._backend_token_refreshable:
+                return False
+            now = time.monotonic()
+            if now - self._backend_token_refreshed_at < _TOKEN_REFRESH_MIN_INTERVAL_SEC:
+                return False
+            self._backend_token_refreshed_at = now
+            self._resolve_user_bearer_token(max(5.0, _env_float("BACKEND_CAMERAS_TIMEOUT", 10.0)))
+            current = self._backend_bearer_token
+            if current and current != rejected:
+                print("[Main Agent] Backend rejected the user token (401); got a new one")
+                return True
+            return False
 
     def _resolve_backend_cameras_fetch(
         self, backend_timeout: float
@@ -402,32 +469,15 @@ class MainAgent:
         agent_token = (_env("STREAMING_AGENT_TOKEN") or _env("AGENT_TOKEN") or "").strip() or None
         prefer_agent_api = _env_bool("BACKEND_USE_AGENT_CAMERA_API", False)
 
+        user_token = self._resolve_user_bearer_token(backend_timeout)
+
         if prefer_agent_api and agent_token:
             url = f"{self._backend_api_base()}/api/agent/cameras"
             print(f"[Main Agent] BACKEND_USE_AGENT_CAMERA_API: {url}")
             return url, agent_token, True
 
         if backend_cameras_url:
-            token = _env("BACKEND_CAMERAS_TOKEN")
-            if not token:
-                username = _env("BACKEND_CAMERAS_USERNAME")
-                password = _env("BACKEND_CAMERAS_PASSWORD")
-                if username and password:
-                    parsed = urlparse(backend_cameras_url)
-                    token_url = _env("BACKEND_TOKEN_URL") or urlunparse(
-                        (parsed.scheme, parsed.netloc, "/token", "", "", "")
-                    )
-                    if token_url:
-                        token = CameraManager.fetch_backend_token(
-                            token_url,
-                            username.strip(),
-                            password.strip(),
-                            timeout=backend_timeout,
-                            scope=_env("BACKEND_TOKEN_SCOPE") or "camera:read",
-                        )
-            if token:
-                self._backend_bearer_token = str(token).strip()
-            return backend_cameras_url, token, False
+            return backend_cameras_url, user_token, False
 
         if agent_token:
             url = f"{self._backend_api_base()}/api/agent/cameras"
@@ -443,25 +493,8 @@ class MainAgent:
         backend_cameras_url = (_env("BACKEND_CAMERAS_URL") or "").strip() or None
         if not backend_cameras_url:
             return None, None, False
-        token = _env("BACKEND_CAMERAS_TOKEN")
-        if not token:
-            username = _env("BACKEND_CAMERAS_USERNAME")
-            password = _env("BACKEND_CAMERAS_PASSWORD")
-            if username and password:
-                parsed = urlparse(backend_cameras_url)
-                token_url = _env("BACKEND_TOKEN_URL") or urlunparse(
-                    (parsed.scheme, parsed.netloc, "/token", "", "", "")
-                )
-                if token_url:
-                    token = CameraManager.fetch_backend_token(
-                        token_url,
-                        username.strip(),
-                        password.strip(),
-                        timeout=backend_timeout,
-                        scope=_env("BACKEND_TOKEN_SCOPE") or "camera:read",
-                    )
-        if token:
-            self._backend_bearer_token = str(token).strip()
+        # The first attempt has just resolved the user token; do not log in a second time.
+        token = self._backend_bearer_token or self._resolve_user_bearer_token(backend_timeout)
         return backend_cameras_url, token, False
 
     def _load_cameras_from_backend(self, cameras_config: str, backend_timeout: float) -> bool:
@@ -1159,6 +1192,11 @@ class MainAgent:
     def _bootstrap_roi_from_backend(self) -> None:
         """One-shot GET /smartcamera/roi-sync (no since) to apply line + exclude zones."""
         if not HAS_REQUESTS or not self.backend_snapshot_base_url or not self._backend_bearer_token:
+            if HAS_REQUESTS and self.backend_snapshot_base_url:
+                print(
+                    "[Main Agent] ROI bootstrap skipped: no user token (BACKEND_CAMERAS_USERNAME/"
+                    "PASSWORD or BACKEND_CAMERAS_TOKEN). ROI still arrives with roi_updated"
+                )
             self._roi_last_sync_at = self._initial_roi_sync_cursor()
             return
         self._roi_last_sync_at = None
@@ -1211,13 +1249,20 @@ class MainAgent:
             if self._roi_last_sync_at:
                 params["since"] = self._roi_last_sync_at
         timeout = max(5.0, _env_float('BACKEND_CAMERAS_TIMEOUT', 10.0))
-        resp = requests.get(
-            url,
-            headers=self._backend_auth_headers(),
-            params=params,
-            timeout=timeout,
-            verify=False,
-        )
+
+        def fetch():
+            return requests.get(
+                url,
+                headers=self._backend_auth_headers(),
+                params=params,
+                timeout=timeout,
+                verify=False,
+            )
+
+        used_token = self._backend_bearer_token
+        resp = fetch()
+        if resp.status_code == 401 and self._refresh_backend_bearer_token(used_token):
+            resp = fetch()
         if resp.status_code == 401:
             print("[Main Agent] ROI sync unauthorized (check BACKEND_CAMERAS_TOKEN / username/password)")
             return
@@ -1349,14 +1394,20 @@ class MainAgent:
         if data is None:
             print(f"[Main Agent] Failed to encode initial snapshot for camera {camera_id}")
             return False
-        headers = None
-        if self._backend_bearer_token:
-            headers = {"Authorization": f"Bearer {self._backend_bearer_token}"}
-        files = {
-            "file": ("snapshot.jpg", data, "image/jpeg"),
-        }
+        def upload():
+            headers = None
+            if self._backend_bearer_token:
+                headers = {"Authorization": f"Bearer {self._backend_bearer_token}"}
+            files = {
+                "file": ("snapshot.jpg", data, "image/jpeg"),
+            }
+            return requests.post(url, headers=headers, files=files, timeout=self._snapshot_upload_timeout)
+
         try:
-            resp = requests.post(url, headers=headers, files=files, timeout=self._snapshot_upload_timeout)
+            used_token = self._backend_bearer_token
+            resp = upload()
+            if resp.status_code == 401 and self._refresh_backend_bearer_token(used_token):
+                resp = upload()
             if resp.status_code == 200:
                 snapshot_url = None
                 try:
@@ -1389,6 +1440,16 @@ class MainAgent:
                 return True
             if resp.status_code == 401:
                 print(f"[Main Agent] Unauthorized (401) for initial snapshot camera {camera_id}: invalid or missing bearer token (check BACKEND_CAMERAS_TOKEN / BACKEND_CAMERAS_USERNAME/PASSWORD)")
+                if not self._backend_token_refreshable:
+                    # Nothing to log in with, so the same upload gets the same answer. Come back
+                    # much later instead of encoding and sending a frame on every retry.
+                    self._snapshot_last_attempt[camera_id] = (
+                        time.monotonic() + _SNAPSHOT_AUTH_BACKOFF_SEC - self._snapshot_retry_interval
+                    )
+                    print(
+                        f"[Main Agent] Snapshot for camera {camera_id} is tried again in "
+                        f"{_SNAPSHOT_AUTH_BACKOFF_SEC / 60:.0f} min, or at once on snapshot_refresh"
+                    )
                 return False
             txt = ""
             try:

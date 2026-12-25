@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 import io
+import itertools
 from collections import deque
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
@@ -88,6 +89,8 @@ class KafkaSenderAgent:
         self._drain_backlog_before_live = bool(rc.get("drain_backlog_before_live", True))
         self._replay_minio_workers = int(rc.get("replay_minio_workers", 8))
         self._replay_prefetch_ahead = int(rc.get("replay_prefetch_ahead", 32))
+        # Queued crops sent to Kafka per wait for its confirmation; 1 waits after every crop.
+        self._replay_kafka_batch = max(1, int(rc.get("replay_kafka_batch", 20)))
         self._replay_minio_retries = int(rc.get("replay_minio_retries", 3))
 
         if self.bootstrap_servers:
@@ -109,6 +112,10 @@ class KafkaSenderAgent:
         self._disk_scanned_at = 0.0
         self._unqueued_spill_pending = False
         self._oldest_queued: deque = deque()
+        # Queue records the drain loop has taken for the batch it is sending. Set and read under
+        # _buffer_lock. The limits must not drop these: both sides work on the oldest records,
+        # and a crop could otherwise be sent and reported as dropped at the same time.
+        self._replaying: Set[str] = set()
         self._wake = threading.Event()
         self._last_broker_check = float("-inf")
         self._next_orphan_replay = 0.0
@@ -543,20 +550,29 @@ class KafkaSenderAgent:
                 pass
         return freed
 
-    def _next_oldest_queued(self) -> Optional[str]:
-        """Oldest queue record still on disk. One directory listing serves many calls."""
-        while True:
-            if not self._oldest_queued:
-                files = self._list_buffer_files()
-                self._recount_queue(files)
-                if not files:
-                    return None
-                # Records are only ever added with a higher sequence number, so the oldest
-                # ones seen now stay the oldest until they are gone.
-                self._oldest_queued.extend(files[:_OLDEST_QUEUED_CACHE])
+    def _pop_droppable(self) -> Optional[str]:
+        while self._oldest_queued:
             path = self._oldest_queued.popleft()
-            if os.path.exists(path):  # replay may have sent it since the listing
+            # Skip what the drain loop is sending now, and what it has sent since the listing.
+            if path not in self._replaying and os.path.exists(path):
                 return path
+        return None
+
+    def _next_oldest_queued(self) -> Optional[str]:
+        """Oldest queue record that may be dropped. One directory listing serves many calls.
+
+        None when the queue is empty or all of it is on its way to Kafka. Caller holds
+        _buffer_lock."""
+        path = self._pop_droppable()
+        if path is None:
+            files = self._list_buffer_files()
+            self._recount_queue(files)
+            # Records are only ever added with a higher sequence number, so the oldest
+            # ones seen now stay the oldest until they are gone.
+            droppable = (f for f in files if f not in self._replaying)
+            self._oldest_queued.extend(itertools.islice(droppable, _OLDEST_QUEUED_CACHE))
+            path = self._pop_droppable()
+        return path
 
     def _drop_oldest_buffered(self, reason: str) -> Optional[int]:
         """Drop the oldest queued crop together with its spilled JPEG.
@@ -713,38 +729,106 @@ class KafkaSenderAgent:
             return True
 
     def _send_kafka_payload(self, payload: dict, camera_key: str) -> None:
-        if not self._producer:
-            raise RuntimeError("Kafka producer not connected")
+        """Send one message and wait until Kafka has confirmed it. Raises if it did not."""
+        error = self._send_kafka_batch([(payload, camera_key)])[0]
+        if error is not None:
+            raise error
 
-        delivery_error: List[Optional[Exception]] = [None]
-        delivery_done = threading.Event()
+    def _send_kafka_batch(
+        self, messages: List[Tuple[dict, str]]
+    ) -> List[Optional[Exception]]:
+        """Hand messages to Kafka in order and wait once for all of them.
 
-        def _on_delivery(err, _msg):
-            if err is not None:
-                delivery_error[0] = err
-            delivery_done.set()
+        Returns one entry per message: None when the broker confirmed it, otherwise why it
+        did not. Waiting once for a group costs one trip to the broker; waiting after every
+        message costs one trip each. Raises only when there is no producer at all.
+        """
+        confirmed = object()
+        outcomes: List[Any] = [None] * len(messages)  # None here: not handed to Kafka yet
+        handed_over = 0
 
-        value = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        def _on_delivery(index: int) -> Callable[[Any, Any], None]:
+            def _callback(err, _msg):
+                # err is the client's own error object; not every version can be raised.
+                outcomes[index] = (
+                    confirmed if err is None else RuntimeError(f"Kafka delivery failed: {err}")
+                )
+
+            return _callback
+
         with self._kafka_lock:
-            self._producer.produce(
-                self.topic,
-                value=value,
-                key=camera_key.encode("utf-8"),
-                callback=_on_delivery,
-            )
-            self._producer.poll(0)
-            remaining = self._producer.flush(timeout=self._delivery_timeout_sec)
+            producer = self._producer
+            if producer is None:
+                raise RuntimeError("Kafka producer not connected")
+            for index, (payload, camera_key) in enumerate(messages):
+                value = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                try:
+                    producer.produce(
+                        self.topic,
+                        value=value,
+                        key=camera_key.encode("utf-8"),
+                        callback=_on_delivery(index),
+                    )
+                except Exception as e:  # e.g. BufferError: the producer's own queue is full
+                    outcomes[index] = e
+                    break  # the rest would overtake this one
+                handed_over += 1
+                producer.poll(0)
+            remaining = producer.flush(timeout=self._delivery_timeout_sec)
 
-        if remaining > 0:
-            raise TimeoutError(f"Kafka flush timed out ({remaining} message(s) still in queue)")
-        if not delivery_done.wait(timeout=1.0):
-            raise TimeoutError("Kafka delivery callback not received")
-        if delivery_error[0] is not None:
-            raise delivery_error[0]
+        for index, outcome in enumerate(outcomes):
+            if outcome is confirmed:
+                outcomes[index] = None
+            elif outcome is None and index < handed_over:
+                outcomes[index] = TimeoutError(
+                    f"Kafka flush timed out ({remaining} message(s) still in queue)"
+                )
+            elif outcome is None:
+                outcomes[index] = RuntimeError("not sent: an earlier message was not accepted")
 
-        self._sent_count += 1
-        if self._sent_count % 50 == 0:
-            print(f"[Kafka Sender Agent] Published {self._sent_count} messages")
+        sent = sum(1 for outcome in outcomes if outcome is None)
+        if (self._sent_count + sent) // 50 > self._sent_count // 50:
+            print(f"[Kafka Sender Agent] Published {self._sent_count + sent} messages")
+        self._sent_count += sent
+        return outcomes
+
+    def _send_replay_group(self, group: List[Tuple[str, dict, str]]) -> Tuple[int, bool]:
+        """Send queued records (path, payload, key) as one group and empty the list.
+
+        Every record Kafka confirmed is removed from the queue, also when another one in
+        the group failed: keeping it would send it a second time on the next round.
+        Returns how many were sent and whether all of them were.
+        """
+        if not group:
+            return 0, True
+        try:
+            outcomes = self._send_kafka_batch([(payload, key) for _path, payload, key in group])
+        except Exception as e:
+            outcomes = [e] * len(group)
+
+        sent = 0
+        failed: Optional[Tuple[str, Exception]] = None
+        for (path, _payload, _key), error in zip(group, outcomes):
+            if error is not None:
+                failed = failed or (path, error)
+                continue
+            sent += 1
+            try:
+                self._remove_buffer_record(path)
+            except OSError as e:
+                print(
+                    f"[Kafka Sender Agent] Sent {os.path.basename(path)} but could not "
+                    f"remove it from the queue: {e}"
+                )
+        del group[:]
+
+        if failed is None:
+            return sent, True
+        path, error = failed
+        print(f"[Kafka Sender Agent] Replay stopped at {os.path.basename(path)}: {error}")
+        if self._is_kafka_transport_error(error):
+            self._mark_kafka_unhealthy(str(error))
+        return sent, False
 
     @staticmethod
     def _slug(value: Optional[str]) -> Optional[str]:
@@ -1006,14 +1090,21 @@ class KafkaSenderAgent:
             # This listing is needed anyway; it also corrects the running count.
             files = self._list_buffer_files()
             self._recount_queue(files)
-        if not files:
+            batch = files[: self._buffer_replay_batch]
+            # Taken under the lock a drop holds from start to end, so a record is either
+            # dropped before this point or left alone until the batch is over.
+            self._replaying = set(batch)
+        if not batch:
             return
 
-        batch = files[: self._buffer_replay_batch]
-        if self._replay_minio_workers > 1 and self._use_minio:
-            self._replay_buffer_parallel(batch)
-        else:
-            self._replay_buffer_sequential(batch)
+        try:
+            if self._replay_minio_workers > 1 and self._use_minio:
+                self._replay_buffer_parallel(batch)
+            else:
+                self._replay_buffer_sequential(batch)
+        finally:
+            with self._buffer_lock:
+                self._replaying = set()
 
     def _log_replay_batch_result(self, replayed: int, discarded: int) -> None:
         if replayed or discarded:
@@ -1032,6 +1123,7 @@ class KafkaSenderAgent:
     def _replay_buffer_sequential(self, files: List[str]) -> None:
         replayed = 0
         discarded = 0
+        group: List[Tuple[str, dict, str]] = []  # ready for Kafka, oldest first
         for path in files:
             loaded = self._read_buffer_record(path)
             if loaded is None:
@@ -1041,18 +1133,25 @@ class KafkaSenderAgent:
             try:
                 if payload.get("local_spill"):
                     self._upload_spill_to_minio(payload)
-
-                self._send_kafka_payload(payload, camera_key)
-                self._remove_buffer_record(path)
-                replayed += 1
             except FileNotFoundError as e:
                 self._discard_corrupt_buffer_file(path, f"missing spill JPEG ({e})")
                 discarded += 1
+                continue
             except Exception as e:
                 print(f"[Kafka Sender Agent] Replay stopped at {os.path.basename(path)}: {e}")
                 if self._is_kafka_transport_error(e):
                     self._mark_kafka_unhealthy(str(e))
                 break
+
+            group.append((path, payload, camera_key))
+            if len(group) >= self._replay_kafka_batch:
+                sent, ok = self._send_replay_group(group)
+                replayed += sent
+                if not ok:
+                    break
+
+        if group and self._kafka_healthy:
+            replayed += self._send_replay_group(group)[0]
 
         self._log_replay_batch_result(replayed, discarded)
 
@@ -1122,6 +1221,7 @@ class KafkaSenderAgent:
                     executor.submit(_minio_worker, item)
 
         replayed = 0
+        group: List[Tuple[str, dict, str]] = []  # ready for Kafka, oldest first
         workers = max(2, self._replay_minio_workers)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="replay-minio") as executor:
             for kafka_idx, item in enumerate(items):
@@ -1154,15 +1254,16 @@ class KafkaSenderAgent:
                     self._minio_connected = False
                     break
 
-                try:
-                    self._send_kafka_payload(item.payload, item.camera_key)
-                    self._remove_buffer_record(item.path)
-                    replayed += 1
-                except Exception as e:
-                    print(f"[Kafka Sender Agent] Replay stopped at {os.path.basename(item.path)}: {e}")
-                    if self._is_kafka_transport_error(e):
-                        self._mark_kafka_unhealthy(str(e))
-                    break
+                group.append((item.path, item.payload, item.camera_key))
+                if len(group) >= self._replay_kafka_batch:
+                    sent, ok = self._send_replay_group(group)
+                    replayed += sent
+                    if not ok:
+                        break
+
+            # What was ready before the loop ended, or before it stopped on a MinIO problem.
+            if group and self._kafka_healthy:
+                replayed += self._send_replay_group(group)[0]
 
         self._log_replay_batch_result(replayed, discarded)
 

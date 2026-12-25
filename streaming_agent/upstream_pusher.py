@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shutil
+import time
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -14,6 +16,10 @@ logger = logging.getLogger(__name__)
 
 # (camera_id, exit_code, stderr_tail)
 UpstreamExitCallback = Callable[[str, int, str], Awaitable[None]] | None
+
+# "-progress pipe:1" makes ffmpeg report, twice a second, how many frames and bytes it has
+# written out. Both stay at 0 until the camera answers and the first picture has gone out.
+_OUTPUT_COUNTER = re.compile(rb"(?:total_size|frame)=(\d+)")
 
 
 def make_stream_key(agent_id: str, camera_id: str) -> str:
@@ -33,6 +39,10 @@ def format_template(tpl: str, *, stream_key: str, agent_id: str, camera_id: str)
 
 class UpstreamPusher:
     """RTSP → RTMP: libx264 transcode (stable timestamps) or H.264 copy when transcode is off."""
+
+    # How long start() waits for the first output bytes. Longer than ffmpeg's own RTSP timeout
+    # (5 s), so a camera that does not answer ends as a failed start, not as a started stream.
+    ready_timeout_sec = 8.0
 
     def __init__(
         self,
@@ -54,6 +64,10 @@ class UpstreamPusher:
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._stderr_bufs: dict[str, list[bytes]] = {}
         self._stderr_tasks: dict[str, asyncio.Task[None]] = {}
+        self._progress_tasks: dict[str, asyncio.Task[None]] = {}
+        # Epoch of the process start() has reported as started. Until then start() is still
+        # waiting on it and reports its exit itself, through its return value.
+        self._handed_over: dict[str, int] = {}
         # Bumped on stop/replace so stale _watch_process tasks ignore their exit.
         self._proc_epoch: dict[str, int] = {}
 
@@ -153,6 +167,8 @@ class UpstreamPusher:
             "-hide_banner",
             "-loglevel",
             "warning",
+            "-progress",
+            "pipe:1",
             "-fflags",
             "+genpts+discardcorrupt+igndts+nobuffer",
             "-err_detect",
@@ -234,6 +250,28 @@ class UpstreamPusher:
         except Exception:
             pass
 
+    async def _watch_progress(
+        self, proc: asyncio.subprocess.Process, started: asyncio.Event
+    ) -> None:
+        """Read ffmpeg's progress reports until it exits; set `started` at the first output bytes.
+
+        The reading must go on for the whole life of the process: a pipe nobody reads fills
+        up after a few minutes and ffmpeg would then stop, mid-stream, on its next report.
+        """
+        if proc.stdout is None:
+            return
+        tail = b""
+        while True:
+            chunk = await proc.stdout.read(4096)
+            if not chunk:
+                return
+            if started.is_set():
+                continue
+            data = tail + chunk
+            if any(int(m.group(1)) > 0 for m in _OUTPUT_COUNTER.finditer(data)):
+                started.set()
+            tail = data[-32:]  # a report can be split between two reads
+
     def _stderr_tail(self, camera_id: str) -> str:
         chunks = self._stderr_bufs.pop(camera_id, [])
         if not chunks:
@@ -306,7 +344,7 @@ class UpstreamPusher:
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
         except Exception as e:
@@ -319,16 +357,38 @@ class UpstreamPusher:
         self._stderr_bufs[camera_id] = []
         drain = asyncio.create_task(self._drain_stderr(camera_id, proc))
         self._stderr_tasks[camera_id] = drain
+        started = asyncio.Event()
+        self._progress_tasks[camera_id] = asyncio.create_task(self._watch_progress(proc, started))
         asyncio.create_task(self._watch_process(camera_id, proc, drain, epoch))
 
-        await asyncio.sleep(1.0)
+        # "Still running after a second" says nothing about a camera that does not answer:
+        # ffmpeg waits for it longer than that. Wait for output instead.
+        deadline = time.monotonic() + self.ready_timeout_sec
+        try:
+            while proc.returncode is None and not started.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+        finally:
+            if proc.returncode is None:
+                # Nobody waits on this process from here on, so its exit is the watcher's to
+                # report. That holds too when this call is cancelled in the middle of the
+                # wait: the process stays, and a later death must still lead to a restart.
+                self._handed_over[camera_id] = epoch
         if proc.returncode is not None:
-            await drain
+            # Not "await drain": stop() may have cancelled it, and that must not cancel us.
+            await asyncio.wait({drain}, timeout=2.0)
             err = self._stderr_tail(camera_id)
-            self._stderr_tasks.pop(camera_id, None)
-            self._procs.pop(camera_id, None)
+            if self._procs.get(camera_id) is proc:
+                self._stderr_tasks.pop(camera_id, None)
+                self._progress_tasks.pop(camera_id, None)
+                self._procs.pop(camera_id, None)
             return False, err or "ffmpeg_exited", {"stream_key": sk}
 
+        if not started.is_set():
+            logger.warning(
+                "upstream camera=%s: ffmpeg is running but wrote nothing in %.0fs",
+                camera_id,
+                self.ready_timeout_sec,
+            )
         logger.info(
             "upstream started camera=%s stream_key=%s -> %s",
             camera_id,
@@ -348,6 +408,7 @@ class UpstreamPusher:
             except asyncio.CancelledError:
                 pass
         self._stderr_bufs.pop(camera_id, None)
+        progress = self._progress_tasks.pop(camera_id, None)
         if not proc:
             return
         if proc.returncode is not None:
@@ -361,6 +422,8 @@ class UpstreamPusher:
                 await proc.wait()
         except ProcessLookupError:
             pass
+        if progress and not progress.done():
+            progress.cancel()
         if reason:
             logger.info("upstream stopped camera=%s reason=%s", camera_id, reason)
         else:
@@ -387,11 +450,10 @@ class UpstreamPusher:
                     await asyncio.wait_for(drain, timeout=2.0)
                 except Exception:
                     pass
-            err_tail = self._stderr_tail(camera_id)
-            self._stderr_tasks.pop(camera_id, None)
             rc = proc.returncode if proc.returncode is not None else -1
-            stale = self._proc_epoch.get(camera_id, 0) != epoch
-            if stale:
+            # Both checks come before anything kept under this camera's id is touched: by
+            # now that may belong to the next process, or start() may be about to read it.
+            if self._proc_epoch.get(camera_id, 0) != epoch:
                 logger.debug(
                     "upstream ffmpeg exit ignored (stale) camera=%s code=%s epoch=%s",
                     camera_id,
@@ -399,6 +461,12 @@ class UpstreamPusher:
                     epoch,
                 )
                 return
+            if self._handed_over.get(camera_id) != epoch:
+                # Ended while start() was still waiting on it. start() reads the stderr
+                # tail and reports the failure through its return value, once.
+                return
+            err_tail = self._stderr_tail(camera_id)
+            self._stderr_tasks.pop(camera_id, None)
             logger.info(
                 "upstream ffmpeg ended camera=%s code=%s stderr_tail=%s",
                 camera_id,
@@ -407,7 +475,10 @@ class UpstreamPusher:
             )
             if self._procs.get(camera_id) is proc:
                 self._procs.pop(camera_id, None)
-            if self.on_process_exit and rc not in (-15, -9):
+                self._progress_tasks.pop(camera_id, None)
+            # Our own stop() is told apart by the epoch above, so an exit that gets here was
+            # not asked for, a kill from outside (the kernel's OOM killer sends -9) included.
+            if self.on_process_exit:
                 try:
                     await self.on_process_exit(camera_id, rc, err_tail)
                 except Exception:

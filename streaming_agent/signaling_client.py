@@ -254,7 +254,7 @@ class SignalingClient:
             sender_err = str(e)[:500]
             logger.warning("reload_cameras via sender IPC failed: %s", e)
 
-        stream_ok = await asyncio.to_thread(self.stream_manager.reload_cameras_from_config)
+        stream_ok = await self.stream_manager.reload_cameras()
         ok = sender_ok and stream_ok
         err_parts = []
         if sender_err:
