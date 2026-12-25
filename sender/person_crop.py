@@ -522,19 +522,24 @@ def _shift_line_params(
     line_params: Optional[Tuple[int, int, int, int, int, int]],
     left: int,
     top: int,
-    cw: int,
-    ch: int,
 ) -> Optional[Tuple[int, int, int, int, int, int]]:
+    """Move the tripwire line into the coordinates of a frame cut by (left, top).
+
+    detect_main reads the line as infinite and only asks which side of it a point is on, so the
+    points are moved and nothing else. They may land outside the cut frame, with negative
+    coordinates too: pulling one back to the frame edge would turn the line, and pulling the
+    inside point back could put it on the line, which switches the filter off.
+    """
     if line_params is None:
         return None
     x1, y1, x2, y2, ix, iy = line_params
     return (
-        max(0, min(int(x1) - left, cw - 1)),
-        max(0, min(int(y1) - top, ch - 1)),
-        max(0, min(int(x2) - left, cw - 1)),
-        max(0, min(int(y2) - top, ch - 1)),
-        max(0, min(int(ix) - left, cw - 1)),
-        max(0, min(int(iy) - top, ch - 1)),
+        int(x1) - left,
+        int(y1) - top,
+        int(x2) - left,
+        int(y2) - top,
+        int(ix) - left,
+        int(iy) - top,
     )
 
 
@@ -593,7 +598,7 @@ def detect_persons(
             ch, cw = detect_frame.shape[:2]
             if cw <= 0 or ch <= 0:
                 return []
-            detect_line = _shift_line_params(line_params, left, top, cw, ch)
+            detect_line = _shift_line_params(line_params, left, top)
         else:
             mid_zones = list(zones)
 

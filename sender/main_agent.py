@@ -328,19 +328,24 @@ class MainAgent:
             )
             return
         env_path = _env("AGENT_ENV_PATH") or os.path.join(_ROOT, ".env")
-        callbacks = ControlCallbacks(
-            on_reload_cameras=self._reload_cameras_from_backend,
-            request_restart=self._request_control_restart,
-        )
         self._control_client = AgentControlClient(
             backend_url=backend_url,
             agent_id=agent_id,
             auth_token=token,
             env_path=env_path,
-            callbacks=callbacks,
+            callbacks=self._control_callbacks(),
             heartbeat_interval_sec=_env_float("STREAMING_HEARTBEAT_INTERVAL_SEC", 15.0),
         )
         self._control_client.start_background()
+
+    def _control_callbacks(self) -> "ControlCallbacks":
+        """What the sender does itself when it, not the streaming agent, holds the WebSocket."""
+        return ControlCallbacks(
+            on_reload_cameras=self._reload_cameras_from_backend,
+            request_restart=self._request_control_restart,
+            on_roi_updated=self.apply_roi_from_payload,
+            on_snapshot_refresh=self.request_snapshot_refresh,
+        )
 
     def _watch_streaming_ws_owner(self) -> None:
         """If streaming-agent starts later, drop our WS client to avoid dual sessions."""
@@ -547,8 +552,14 @@ class MainAgent:
         backend_timeout = _env_float("BACKEND_CAMERAS_TIMEOUT", 10.0)
         if not self._load_cameras_from_backend(cameras_config, backend_timeout):
             self.camera_manager.config_file = cameras_config
-            self.camera_manager.reload()
-            print(f"[Main Agent] reload_cameras: {len(self.camera_manager.cameras)} camera(s) from file")
+            n_before = len(self.camera_manager.cameras)
+            if self.camera_manager.reload():
+                print(f"[Main Agent] reload_cameras: {len(self.camera_manager.cameras)} camera(s) from file")
+            else:
+                print(
+                    f"[Main Agent] reload_cameras: backend unreachable and {cameras_config} "
+                    f"unreadable; the {n_before} running camera(s) are left as they are"
+                )
         self._sync_capture_agents()
 
     def _frame_callback_for(self, camera_id: str):
