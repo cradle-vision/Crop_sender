@@ -32,6 +32,11 @@ except ImportError:  # pragma: no cover
 @dataclass
 class ControlCallbacks:
     on_reload_cameras: Optional[Callable[[], None]] = None
+    # ROI and snapshot commands belong to whoever holds the WebSocket. With the streaming
+    # profile that is the streaming agent, which forwards them to the sender; without it the
+    # sender holds the socket itself and must take them here, or they are lost.
+    on_roi_updated: Optional[Callable[[dict[str, Any]], bool]] = None
+    on_snapshot_refresh: Optional[Callable[[str], bool]] = None
     on_env_applied: Optional[Callable[[dict[str, str]], None]] = None
     request_restart: Optional[Callable[[], None]] = None
 
@@ -222,11 +227,49 @@ class AgentControlClient:
         if t == "reload_cameras":
             await self._handle_reload_cameras(msg)
             return
-        # Ignore stream commands here — streaming-agent owns those when present.
-        if t in ("start_stream", "stop_stream", "viewer_join", "viewer_leave", "roi_updated", "snapshot_refresh"):
+        if t == "roi_updated":
+            await self._handle_roi_updated(msg)
+            return
+        if t == "snapshot_refresh":
+            await self._handle_snapshot_refresh(msg)
+            return
+        # Live video needs the streaming agent; this client cannot serve it.
+        if t in ("start_stream", "stop_stream", "viewer_join", "viewer_leave"):
             logger.debug("control client ignoring stream command type=%s", t)
             return
         logger.debug("control client unhandled type=%s", t)
+
+    async def _handle_snapshot_refresh(self, msg: dict[str, Any]) -> None:
+        cam_id = str(msg.get("smartcamera_id") or msg.get("camera_id") or "").strip()
+        if not self.callbacks.on_snapshot_refresh:
+            logger.debug("control client has no snapshot handler; ignoring camera=%s", cam_id)
+            return
+        try:
+            ok = await asyncio.to_thread(self.callbacks.on_snapshot_refresh, cam_id)
+            if ok:
+                logger.info("snapshot_refresh queued camera=%s", cam_id)
+            else:
+                logger.warning("snapshot_refresh not queued camera=%s", cam_id)
+        except Exception as exc:
+            logger.warning("snapshot_refresh failed camera=%s: %s", cam_id, exc)
+
+    async def _handle_roi_updated(self, msg: dict[str, Any]) -> None:
+        cam_id = str(msg.get("smartcamera_id") or msg.get("camera_id") or "").strip()
+        if msg.get("refresh_snapshot"):
+            await self._handle_snapshot_refresh(msg)
+        if not self.callbacks.on_roi_updated:
+            logger.debug("control client has no ROI handler; ignoring camera=%s", cam_id)
+            return
+        try:
+            ok = await asyncio.to_thread(self.callbacks.on_roi_updated, msg)
+            if ok:
+                logger.info("roi_updated applied camera=%s", cam_id)
+            else:
+                logger.warning(
+                    "roi_updated not applied camera=%s (unknown camera or empty ROI data)", cam_id
+                )
+        except Exception as exc:
+            logger.warning("roi_updated failed camera=%s: %s", cam_id, exc)
 
     async def _handle_apply_env(self, msg: dict[str, Any]) -> None:
         self.update_status = "applying"

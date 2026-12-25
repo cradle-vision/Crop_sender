@@ -1,9 +1,12 @@
+import errno
 import functools
 import yaml
 import os
 import json
 import ssl
+import stat
 import subprocess
+import tempfile
 import threading
 import urllib.request
 import urllib.parse
@@ -58,6 +61,63 @@ _ROI_FIELDS = (
     "line_x1", "line_y1", "line_x2", "line_y2", "inside_x", "inside_y", "line_active",
     "roi_updated_at", "exclude_zones", "exclude_zones_active",
 )
+
+
+# A cameras.yaml that did not exist before is created readable for everyone: the streaming agent
+# reads it from its own container, and the host user edits it.
+_NEW_FILE_MODE = 0o644
+
+
+def _write_file_atomically(path: str, text: str) -> None:
+    """Replace path with text so that nobody ever sees a half-written file.
+
+    The text goes to a temp file next to the target, is flushed to disk, and is then renamed
+    over the target. A power cut and a concurrent reader (the streaming agent reads this file
+    from its own container) both get either the old file or the new one.
+    """
+    directory = os.path.dirname(path) or "."
+    try:
+        existing = os.stat(path)
+    except OSError:
+        existing = None
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".cameras-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        # mkstemp makes the file private (0600) and ours. Keep what the old file had, so the
+        # host user and the other container can still read and edit it.
+        os.chmod(tmp_path, stat.S_IMODE(existing.st_mode) if existing else _NEW_FILE_MODE)
+        if existing is not None:
+            try:
+                os.chown(tmp_path, existing.st_uid, existing.st_gid)
+            except OSError:
+                pass  # not root: the file becomes ours, like any file we create
+        try:
+            os.replace(tmp_path, path)
+        except OSError as e:
+            if e.errno not in (errno.EBUSY, errno.EXDEV):
+                raise
+            # The file is itself a mount point (bind-mounted on its own, like .env), so it
+            # cannot be renamed over. Write it in place: not atomic, but saved.
+            print(f"[Camera Manager] {path} cannot be replaced ({e}); writing it in place")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            return
+    finally:
+        try:
+            os.unlink(tmp_path)  # already renamed away after a successful replace
+        except OSError:
+            pass
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)  # make the rename itself survive a power cut
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def _locked(method):
@@ -490,36 +550,65 @@ class CameraManager:
         print(f"[Camera Manager] Backend response keys: {keys}, no known list found")
         return data
     
-    def reload(self) -> None:
-        """Reload cameras from config file (or leave to MainAgent for backend fetch)."""
+    def reload(self) -> bool:
+        """Reload cameras from config file (or leave to MainAgent for backend fetch).
+
+        Returns False when the file could not be read; the cameras already loaded are kept.
+        """
         if self.config_file and os.path.isfile(self.config_file):
-            self.load_cameras()
-        else:
-            raise RuntimeError("No cameras config file to reload")
+            return self.load_cameras()
+        raise RuntimeError("No cameras config file to reload")
 
     @_locked
-    def load_cameras(self):
-        """Load cameras from config file. If path is a directory (e.g. Docker mount), use ../config/cameras.yaml."""
+    def load_cameras(self) -> bool:
+        """Load cameras from config file. If path is a directory (e.g. Docker mount), use ../config/cameras.yaml.
+
+        A file that cannot be read or is not a camera list changes nothing: the cameras already
+        loaded keep running. An entry that cannot become a camera is skipped on its own.
+        Returns True when the file was read as a camera list.
+        """
         if not self.config_file:
             self.cameras = {}
-            return
+            return False
         load_path = self.config_file
         if os.path.isdir(self.config_file):
             load_path = os.path.normpath(os.path.join(os.path.dirname(self.config_file), 'config', 'cameras.yaml'))
             if not os.path.isfile(load_path):
                 print(f"[Camera Manager] Config path is a directory; expected file at {load_path} (create or fetch from backend)")
                 self.cameras = {}
-                return
+                return False
         if not os.path.exists(load_path):
             print(f"[Camera Manager] Config file not found: {load_path}")
             self.cameras = {}
-            return
+            return False
         try:
             with open(load_path, 'r', encoding='utf-8') as f:
-                data = yaml.safe_load(f) or {}
-            cameras_list = data.get('cameras', [])
-            loaded = dict(self.cameras)
-            for cam_data in cameras_list:
+                data = yaml.safe_load(f)
+            if data is None:
+                data = {}
+            if not isinstance(data, dict):
+                raise ValueError(f"expected a mapping with a 'cameras' list, got {type(data).__name__}")
+            cameras_list = data.get('cameras')
+            if cameras_list is None:
+                cameras_list = []
+            if not isinstance(cameras_list, list):
+                raise ValueError(f"'cameras' must be a list, got {type(cameras_list).__name__}")
+        except Exception as e:
+            print(
+                f"[Camera Manager] Config load error in {load_path}: {e}. "
+                f"Keeping the {len(self.cameras)} camera(s) already loaded"
+            )
+            return False
+        valid_keys = {f.name for f in fields(CameraInfo)}
+        unknown_keys: Set[str] = set()
+        loaded = dict(self.cameras)
+        for index, cam_data in enumerate(cameras_list):
+            try:
+                if not isinstance(cam_data, dict):
+                    raise TypeError(f"expected a mapping, got {type(cam_data).__name__}")
+                # A file written by a newer version can carry fields this one does not know.
+                unknown_keys.update(k for k in cam_data if k not in valid_keys)
+                cam_data = {k: v for k, v in cam_data.items() if k in valid_keys}
                 if 'camera_id' in cam_data:
                     camera_id = str(cam_data['camera_id'])
                     camera_id = camera_id.encode('utf-8', errors='ignore').decode('utf-8')
@@ -527,12 +616,15 @@ class CameraManager:
                         continue
                     cam_data['camera_id'] = camera_id
                 camera = CameraInfo(**cam_data)
-                loaded[camera.camera_id] = camera
-            self.cameras = loaded
-            print(f"[Camera Manager] Loaded {len(self.cameras)} cameras from {load_path}")
-        except Exception as e:
-            print(f"[Camera Manager] Config load error: {e}")
-            self.cameras = {}
+            except Exception as e:
+                print(f"[Camera Manager] Skip camera entry #{index + 1} in {load_path}: {e}")
+                continue
+            loaded[camera.camera_id] = camera
+        self.cameras = loaded
+        if unknown_keys:
+            print(f"[Camera Manager] Ignored unknown field(s) in {load_path}: {', '.join(sorted(map(str, unknown_keys)))}")
+        print(f"[Camera Manager] Loaded {len(self.cameras)} cameras from {load_path}")
+        return True
     
     @_locked
     def save_cameras(self):
@@ -548,9 +640,10 @@ class CameraManager:
             parent = os.path.dirname(save_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            with open(save_path, 'w', encoding='utf-8') as f:
-                yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-            
+            # Build the whole text first: a camera that cannot be written must not cost the file.
+            text = yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
+            _write_file_atomically(save_path, text)
+
             print(f"[Camera Manager] Saved {len(self.cameras)} cameras to {save_path}")
             return True
         except Exception as e:

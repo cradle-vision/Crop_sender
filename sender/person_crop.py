@@ -86,6 +86,39 @@ _all_sessions: list["_PersistentDetector"] = []
 _all_sessions_lock = threading.Lock()
 _persistent_logged = False
 
+# Frames in flight: detector -> monotonic deadline. Reading the answer and writing the frame are
+# blocking pipe calls, so a deadline checked between them never fires on a detector that went
+# silent. The watchdog kills the process instead, which makes both calls return at once.
+_watch_lock = threading.Lock()
+_watched: dict = {}
+_watchdog_started = False
+
+
+def _watchdog_loop() -> None:
+    while True:
+        time.sleep(max(0.05, min(1.0, _TIMEOUT_SEC / 4.0)))
+        now = time.monotonic()
+        with _watch_lock:
+            overdue = [det for det, deadline in _watched.items() if now >= deadline]
+            for det in overdue:
+                del _watched[det]
+        for det in overdue:
+            det.cut_off()
+
+
+def _watch(detector: "_PersistentDetector") -> None:
+    global _watchdog_started
+    with _watch_lock:
+        _watched[detector] = time.monotonic() + _TIMEOUT_SEC
+        if not _watchdog_started:
+            _watchdog_started = True
+            threading.Thread(target=_watchdog_loop, name="detector-watchdog", daemon=True).start()
+
+
+def _unwatch(detector: "_PersistentDetector") -> None:
+    with _watch_lock:
+        _watched.pop(detector, None)
+
 
 def _supports_stdin_bgr(binary: Path, lib_dir: Optional[Path]) -> bool:
     global _STDIN_MODE_ERROR
@@ -201,6 +234,19 @@ class _PersistentDetector:
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
         self._lock = threading.Lock()
+        self._timed_out = False
+
+    def cut_off(self) -> None:
+        """Called by the watchdog: the frame in flight ran out of time."""
+        self._timed_out = True
+        print(
+            f"[PersonDetector] person_detect timeout after {_TIMEOUT_SEC}s "
+            f"for frame {self.w}x{self.h}; killing detect_main (a new one starts on the next frame)"
+        )
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
 
     def _drain_stderr(self) -> None:
         try:
@@ -247,35 +293,45 @@ class _PersistentDetector:
         if len(payload) != expected:
             return []
         with self._lock:
+            self._timed_out = False
+            _watch(self)
             try:
-                assert self.proc.stdin is not None
-                assert self.proc.stdout is not None
-                self.proc.stdin.write(payload)
-                self.proc.stdin.flush()
-            except BrokenPipeError:
-                return None
-            deadline = time.monotonic() + _TIMEOUT_SEC
-            lines: list[str] = []
-            while time.monotonic() < deadline:
-                if self.proc.poll() is not None:
-                    err = self._stderr_tail()
-                    if err:
-                        print(f"[PersonDetector] detect_main exited: {err[:500]}")
-                    return None
-                line = self.proc.stdout.readline()
-                if not line:
-                    return None
-                text = line.decode("utf-8", errors="replace").strip()
-                if text == _FRAME_END:
-                    return _parse_rects("\n".join(lines), self.w, self.h, self.conf_threshold)
-                if text:
-                    lines.append(text)
-            print(
-                f"[PersonDetector] person_detect timeout after {_TIMEOUT_SEC}s "
-                f"for frame {self.w}x{self.h} (persistent worker)"
-            )
-            self.close()
+                return self._exchange(payload)
+            finally:
+                _unwatch(self)
+
+    def _exchange(self, payload: bytes) -> Optional[List[Tuple[int, int, int, int]]]:
+        """Send one frame and read its answer. The watchdog ends a call that blocks too long."""
+        try:
+            assert self.proc.stdin is not None
+            assert self.proc.stdout is not None
+            self.proc.stdin.write(payload)
+            self.proc.stdin.flush()
+        except OSError:  # BrokenPipeError included: the process died or was cut off
             return None
+        deadline = time.monotonic() + _TIMEOUT_SEC
+        lines: list[str] = []
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                err = self._stderr_tail()
+                if err and not self._timed_out:
+                    print(f"[PersonDetector] detect_main exited: {err[:500]}")
+                return None
+            line = self.proc.stdout.readline()
+            if not line:
+                return None
+            text = line.decode("utf-8", errors="replace").strip()
+            if text == _FRAME_END:
+                return _parse_rects("\n".join(lines), self.w, self.h, self.conf_threshold)
+            if text:
+                lines.append(text)
+        # Still talking but never finished the frame.
+        print(
+            f"[PersonDetector] person_detect timeout after {_TIMEOUT_SEC}s "
+            f"for frame {self.w}x{self.h} (persistent worker)"
+        )
+        self.close()
+        return None
 
 
 def _close_all_sessions() -> None:
@@ -466,19 +522,24 @@ def _shift_line_params(
     line_params: Optional[Tuple[int, int, int, int, int, int]],
     left: int,
     top: int,
-    cw: int,
-    ch: int,
 ) -> Optional[Tuple[int, int, int, int, int, int]]:
+    """Move the tripwire line into the coordinates of a frame cut by (left, top).
+
+    detect_main reads the line as infinite and only asks which side of it a point is on, so the
+    points are moved and nothing else. They may land outside the cut frame, with negative
+    coordinates too: pulling one back to the frame edge would turn the line, and pulling the
+    inside point back could put it on the line, which switches the filter off.
+    """
     if line_params is None:
         return None
     x1, y1, x2, y2, ix, iy = line_params
     return (
-        max(0, min(int(x1) - left, cw - 1)),
-        max(0, min(int(y1) - top, ch - 1)),
-        max(0, min(int(x2) - left, cw - 1)),
-        max(0, min(int(y2) - top, ch - 1)),
-        max(0, min(int(ix) - left, cw - 1)),
-        max(0, min(int(iy) - top, ch - 1)),
+        int(x1) - left,
+        int(y1) - top,
+        int(x2) - left,
+        int(y2) - top,
+        int(ix) - left,
+        int(iy) - top,
     )
 
 
@@ -537,7 +598,7 @@ def detect_persons(
             ch, cw = detect_frame.shape[:2]
             if cw <= 0 or ch <= 0:
                 return []
-            detect_line = _shift_line_params(line_params, left, top, cw, ch)
+            detect_line = _shift_line_params(line_params, left, top)
         else:
             mid_zones = list(zones)
 

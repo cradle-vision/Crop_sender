@@ -22,6 +22,11 @@ class Nv12Frame:
     def shape(self):
         return (self.height, self.width, 3)
 
+    @property
+    def nbytes(self) -> int:
+        """Memory the frame holds, like ndarray.nbytes (NV12 is half the size of BGR)."""
+        return int(self.data.nbytes)
+
     def copy(self) -> "Nv12Frame":
         return Nv12Frame(self.data.copy(), self.width, self.height)
 

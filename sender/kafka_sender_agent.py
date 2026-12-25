@@ -4,6 +4,8 @@ import threading
 import time
 import uuid
 import io
+import itertools
+from collections import deque
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Dict, Any, Tuple, List, Callable, Set
@@ -31,6 +33,16 @@ except ImportError:
 _UNQUEUED_SPILL_SLACK = 16
 # A JPEG younger than this may belong to a crop that another thread is about to queue.
 _UNQUEUED_SPILL_MIN_AGE_SEC = 120.0
+# While over the byte limit, re-measure the disk at most this often; in between, the running
+# total (every add and remove is recorded) decides.
+_DISK_RESCAN_SEC = 60.0
+# Below the limit, still re-measure this often: files the running total never saw (a JPEG
+# whose queueing failed, anything written by hand) would otherwise go unnoticed.
+_DISK_RESYNC_SEC = 600.0
+# Oldest queue records remembered from one directory listing, for dropping at the item limit.
+_OLDEST_QUEUED_CACHE = 1000
+# Leftover spill is rare; looking for it means reading every queued record.
+_ORPHAN_REPLAY_INTERVAL_SEC = 60.0
 
 
 class KafkaSenderAgent:
@@ -77,6 +89,8 @@ class KafkaSenderAgent:
         self._drain_backlog_before_live = bool(rc.get("drain_backlog_before_live", True))
         self._replay_minio_workers = int(rc.get("replay_minio_workers", 8))
         self._replay_prefetch_ahead = int(rc.get("replay_prefetch_ahead", 32))
+        # Queued crops sent to Kafka per wait for its confirmation; 1 waits after every crop.
+        self._replay_kafka_batch = max(1, int(rc.get("replay_kafka_batch", 20)))
         self._replay_minio_retries = int(rc.get("replay_minio_retries", 3))
 
         if self.bootstrap_servers:
@@ -88,7 +102,23 @@ class KafkaSenderAgent:
         self._minio_connected = False
         self._kafka_healthy = False
         self._kafka_lock = threading.Lock()
-        self._buffer_lock = threading.Lock()
+        # Reentrant: the queue helpers take it themselves and are also called while it is held.
+        self._buffer_lock = threading.RLock()
+        # Running totals, so queueing a crop does not list the queue or walk the spill directory.
+        # None means "not measured yet". Lock order: _buffer_lock, then _stats_lock.
+        self._stats_lock = threading.Lock()
+        self._queued_count: Optional[int] = None
+        self._disk_bytes: Optional[int] = None
+        self._disk_scanned_at = 0.0
+        self._unqueued_spill_pending = False
+        self._oldest_queued: deque = deque()
+        # Queue records the drain loop has taken for the batch it is sending. Set and read under
+        # _buffer_lock. The limits must not drop these: both sides work on the oldest records,
+        # and a crop could otherwise be sent and reported as dropped at the same time.
+        self._replaying: Set[str] = set()
+        self._wake = threading.Event()
+        self._last_broker_check = float("-inf")
+        self._next_orphan_replay = 0.0
         self._buffer_seq = 0
         self._buffer_enqueue_count = 0
         self._sent_count = 0
@@ -280,14 +310,20 @@ class KafkaSenderAgent:
 
     def stop_auto_reconnect(self) -> None:
         self._reconnect_stop.set()
+        self._wake.set()
         if self._reconnect_thread and self._reconnect_thread.is_alive():
             self._reconnect_thread.join(timeout=5)
 
     def _drain_buffer_when_healthy(self) -> None:
         """Replay multiple batches per wake cycle while Kafka is up."""
-        with self._kafka_lock:
-            if self._producer:
-                self._producer.list_topics(timeout=self._broker_check_sec)
+        # The loop now also wakes for every new crop; the broker check keeps its old pace
+        # (a failed send marks Kafka unhealthy on its own).
+        now = time.monotonic()
+        if now - self._last_broker_check >= self._drain_poll_sec:
+            self._last_broker_check = now
+            with self._kafka_lock:
+                if self._producer:
+                    self._producer.list_topics(timeout=self._broker_check_sec)
 
         rounds = 0
         while self._kafka_healthy and self._has_backlog() and rounds < self._buffer_replay_max_rounds:
@@ -302,7 +338,12 @@ class KafkaSenderAgent:
             try:
                 if self._use_minio and not self._minio_connected:
                     self._connect_minio()
-                if self._use_minio and self._minio_connected:
+                if (
+                    self._use_minio
+                    and self._minio_connected
+                    and time.monotonic() >= self._next_orphan_replay
+                ):
+                    self._next_orphan_replay = time.monotonic() + _ORPHAN_REPLAY_INTERVAL_SEC
                     self._replay_orphan_spill_batch()
 
                 if self._kafka_healthy:
@@ -330,7 +371,20 @@ class KafkaSenderAgent:
                 print(f"[Kafka Sender Agent] Reconnect loop error: {e}")
 
             sleep_sec = self._drain_poll_sec if self._has_backlog() else self._reconnect_sec
-            self._reconnect_stop.wait(sleep_sec)
+            self._wait_for_work(sleep_sec)
+
+    def _wait_for_work(self, timeout: float) -> None:
+        """Sleep until the timer, a stop request, or a newly queued crop that Kafka can take."""
+        deadline = time.monotonic() + timeout
+        while not self._reconnect_stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if self._wake.wait(remaining):
+                self._wake.clear()
+                if self._kafka_healthy:
+                    return
+                # Kafka is down: a new crop does not make the next reconnect attempt due sooner.
 
     def disconnect(self) -> None:
         self.stop_auto_reconnect()
@@ -362,26 +416,70 @@ class KafkaSenderAgent:
         return [os.path.join(self._buffer_dir, n) for n in names]
 
     def _buffer_count(self) -> int:
-        return len(self._list_buffer_files())
+        count = self._queued_count
+        if count is not None:
+            return count
+        with self._buffer_lock:
+            return self._recount_queue(self._list_buffer_files())
+
+    def _recount_queue(self, files: List[str]) -> int:
+        """Take a fresh directory listing as the truth. Caller holds _buffer_lock."""
+        with self._stats_lock:
+            self._queued_count = len(files)
+        return len(files)
+
+    def _track(self, count: int = 0, size: int = 0) -> None:
+        """Record a queue record or bytes added (+) or removed (-) on disk."""
+        with self._stats_lock:
+            if count and self._queued_count is not None:
+                self._queued_count = max(0, self._queued_count + count)
+            if size and self._disk_bytes is not None:
+                self._disk_bytes = max(0, self._disk_bytes + size)
+
+    def _unlink(self, path: str) -> int:
+        """os.remove that also takes the file off the running disk total. Raises like os.remove."""
+        size = os.path.getsize(path)
+        os.remove(path)
+        self._track(size=-size)
+        return size
+
+    def _remove_buffer_record(self, path: str) -> int:
+        """Remove one queue record and keep the running totals right. Raises like os.remove."""
+        size = self._unlink(path)
+        self._track(count=-1)
+        return size
 
     def _buffer_bytes(self) -> int:
-        total = 0
-        for path in self._list_buffer_files():
-            try:
-                total += os.path.getsize(path)
-            except OSError:
-                pass
-        if self._local_spill_enabled and os.path.isdir(self._local_spill_dir):
-            for root, _dirs, files in os.walk(self._local_spill_dir):
-                for name in files:
-                    try:
-                        total += os.path.getsize(os.path.join(root, name))
-                    except OSError:
-                        pass
-        return total
+        """Measure queue + spill on disk. Costs one stat per file, so not for the per-crop path."""
+        with self._buffer_lock:
+            files = self._list_buffer_files()
+            total = 0
+            for path in files:
+                try:
+                    total += os.path.getsize(path)
+                except OSError:
+                    pass
+            jpgs = 0
+            if self._local_spill_enabled and os.path.isdir(self._local_spill_dir):
+                for root, _dirs, names in os.walk(self._local_spill_dir):
+                    for name in names:
+                        try:
+                            total += os.path.getsize(os.path.join(root, name))
+                        except OSError:
+                            continue
+                        if name.endswith(".jpg"):
+                            jpgs += 1
+            with self._stats_lock:
+                self._queued_count = len(files)
+                self._disk_bytes = total
+            self._disk_scanned_at = time.monotonic()
+            # More JPEGs than queue records: some have no record and only this scan can see them.
+            self._unqueued_spill_pending = jpgs > len(files) + _UNQUEUED_SPILL_SLACK
+            return total
 
     def _init_buffer_seq(self) -> None:
         files = self._list_buffer_files()
+        self._recount_queue(files)
         if not files:
             self._buffer_seq = 0
             return
@@ -398,7 +496,7 @@ class KafkaSenderAgent:
     def _discard_corrupt_buffer_file(self, path: str, reason: str) -> None:
         name = os.path.basename(path)
         try:
-            os.remove(path)
+            self._remove_buffer_record(path)
             print(f"[Kafka Sender Agent] Dropped corrupt buffer file {name}: {reason}")
         except OSError as e:
             print(f"[Kafka Sender Agent] Failed to drop corrupt buffer file {name}: {e}")
@@ -442,27 +540,47 @@ class KafkaSenderAgent:
         )
         return any(n in msg for n in needles)
 
-    @staticmethod
-    def _remove_spill_file(local_path: str) -> int:
+    def _remove_spill_file(self, local_path: str) -> int:
         """Delete a spilled JPEG and its .meta.json; return the bytes freed."""
         freed = 0
         for path in (local_path, local_path + ".meta.json"):
             try:
-                size = os.path.getsize(path)
-                os.remove(path)
-                freed += size
+                freed += self._unlink(path)
             except OSError:
                 pass
         return freed
+
+    def _pop_droppable(self) -> Optional[str]:
+        while self._oldest_queued:
+            path = self._oldest_queued.popleft()
+            # Skip what the drain loop is sending now, and what it has sent since the listing.
+            if path not in self._replaying and os.path.exists(path):
+                return path
+        return None
+
+    def _next_oldest_queued(self) -> Optional[str]:
+        """Oldest queue record that may be dropped. One directory listing serves many calls.
+
+        None when the queue is empty or all of it is on its way to Kafka. Caller holds
+        _buffer_lock."""
+        path = self._pop_droppable()
+        if path is None:
+            files = self._list_buffer_files()
+            self._recount_queue(files)
+            # Records are only ever added with a higher sequence number, so the oldest
+            # ones seen now stay the oldest until they are gone.
+            droppable = (f for f in files if f not in self._replaying)
+            self._oldest_queued.extend(itertools.islice(droppable, _OLDEST_QUEUED_CACHE))
+            path = self._pop_droppable()
+        return path
 
     def _drop_oldest_buffered(self, reason: str) -> Optional[int]:
         """Drop the oldest queued crop together with its spilled JPEG.
 
         Returns the bytes freed, or None when nothing could be dropped."""
-        files = self._list_buffer_files()
-        if not files:
+        oldest = self._next_oldest_queued()
+        if oldest is None:
             return None
-        oldest = files[0]
         visitor_ts = None
         local_path = None
         try:
@@ -475,8 +593,7 @@ class KafkaSenderAgent:
         except Exception:
             pass
         try:
-            freed = os.path.getsize(oldest)
-            os.remove(oldest)
+            freed = self._remove_buffer_record(oldest)
         except OSError as e:
             print(f"[Kafka Sender Agent] Failed to drop oldest buffer file: {e}")
             return None
@@ -489,8 +606,10 @@ class KafkaSenderAgent:
         )
         return freed
 
-    def _drop_unqueued_spill(self, need: int, keep_path: Optional[str]) -> int:
-        """Delete the oldest spilled JPEGs no queue entry points to; return the bytes freed."""
+    def _drop_unqueued_spill(self, need: int, keep_path: Optional[str]) -> bool:
+        """Delete the oldest spilled JPEGs no queue entry points to, until `need` bytes are freed.
+
+        Returns True while more of them are left for a later call."""
         queued = self._buffered_spill_paths()
         keep = os.path.normpath(keep_path) if keep_path else None
         cutoff = time.time() - _UNQUEUED_SPILL_MIN_AGE_SEC
@@ -521,21 +640,43 @@ class KafkaSenderAgent:
                 f"[Kafka Sender Agent] Buffer over {self._buffer_max_bytes} bytes; "
                 f"dropped {dropped} spilled JPEG(s) that had no queue entry"
             )
-        return freed
+        return dropped < len(candidates)
 
     def _enforce_buffer_byte_limit(self, incoming_path: Optional[str]) -> None:
-        """Free space until buffer + spill fit under buffer_max_bytes."""
-        excess = self._buffer_bytes() - self._buffer_max_bytes
-        if excess < 0:
+        """Free space until buffer + spill fit under buffer_max_bytes. Caller holds _buffer_lock."""
+        limit = self._buffer_max_bytes
+        measured = self._disk_bytes
+        age = time.monotonic() - self._disk_scanned_at
+        if (
+            measured is None
+            or age >= _DISK_RESYNC_SEC
+            or (measured >= limit and age >= _DISK_RESCAN_SEC)
+        ):
+            measured = self._buffer_bytes()
+        if measured < limit:
             return
         # Dropping queued crops cannot free JPEGs the queue does not point to, so those go first.
-        if self._spill_jpg_count() > self._buffer_count() + _UNQUEUED_SPILL_SLACK:
-            excess -= self._drop_unqueued_spill(excess, incoming_path)
-        while excess >= 0:
-            freed = self._drop_oldest_buffered(f"Buffer over {self._buffer_max_bytes} bytes")
-            if freed is None:
+        # A little extra is freed so the next crops do not each need another pass over the queue.
+        if self._unqueued_spill_pending:
+            self._unqueued_spill_pending = self._drop_unqueued_spill(
+                measured - limit + limit // 100, incoming_path
+            )
+        while self._disk_bytes >= limit:
+            if self._drop_oldest_buffered(f"Buffer over {limit} bytes") is None:
                 break
-            excess -= freed
+
+    @staticmethod
+    def _spill_size(local_path: Optional[str]) -> int:
+        """Bytes a spilled crop takes on disk: the JPEG and its .meta.json."""
+        if not local_path:
+            return 0
+        total = 0
+        for path in (local_path, local_path + ".meta.json"):
+            try:
+                total += os.path.getsize(path)
+            except OSError:
+                pass
+        return total
 
     def _enqueue_buffer(self, payload: dict, camera_key: str) -> bool:
         if not self._buffer_enabled:
@@ -545,9 +686,11 @@ class KafkaSenderAgent:
                 if self._drop_oldest_buffered(f"Buffer full ({self._buffer_max_items})") is None:
                     break
             if self._buffer_max_bytes:
-                self._enforce_buffer_byte_limit(
-                    payload.get("local_path") if payload.get("local_spill") else None
-                )
+                incoming = payload.get("local_path") if payload.get("local_spill") else None
+                # The JPEG of this crop is already on disk but not yet in the running total.
+                # (A fresh measurement inside the call below would include it anyway.)
+                self._track(size=self._spill_size(incoming))
+                self._enforce_buffer_byte_limit(incoming)
 
             seq = self._next_buffer_seq()
             filename = f"{seq:012d}_{uuid.uuid4().hex[:8]}.json"
@@ -571,6 +714,12 @@ class KafkaSenderAgent:
                 print(f"[Kafka Sender Agent] Buffer enqueue failed: {e}")
                 return False
 
+            try:
+                record_size = os.path.getsize(path)
+            except OSError:
+                record_size = 0
+            self._track(count=1, size=record_size)
+            self._wake.set()  # let the drain loop send it now instead of at its next timer
             self._buffer_enqueue_count += 1
             if self._buffer_enqueue_count == 1 or self._buffer_enqueue_count % 25 == 0:
                 print(
@@ -580,38 +729,106 @@ class KafkaSenderAgent:
             return True
 
     def _send_kafka_payload(self, payload: dict, camera_key: str) -> None:
-        if not self._producer:
-            raise RuntimeError("Kafka producer not connected")
+        """Send one message and wait until Kafka has confirmed it. Raises if it did not."""
+        error = self._send_kafka_batch([(payload, camera_key)])[0]
+        if error is not None:
+            raise error
 
-        delivery_error: List[Optional[Exception]] = [None]
-        delivery_done = threading.Event()
+    def _send_kafka_batch(
+        self, messages: List[Tuple[dict, str]]
+    ) -> List[Optional[Exception]]:
+        """Hand messages to Kafka in order and wait once for all of them.
 
-        def _on_delivery(err, _msg):
-            if err is not None:
-                delivery_error[0] = err
-            delivery_done.set()
+        Returns one entry per message: None when the broker confirmed it, otherwise why it
+        did not. Waiting once for a group costs one trip to the broker; waiting after every
+        message costs one trip each. Raises only when there is no producer at all.
+        """
+        confirmed = object()
+        outcomes: List[Any] = [None] * len(messages)  # None here: not handed to Kafka yet
+        handed_over = 0
 
-        value = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        def _on_delivery(index: int) -> Callable[[Any, Any], None]:
+            def _callback(err, _msg):
+                # err is the client's own error object; not every version can be raised.
+                outcomes[index] = (
+                    confirmed if err is None else RuntimeError(f"Kafka delivery failed: {err}")
+                )
+
+            return _callback
+
         with self._kafka_lock:
-            self._producer.produce(
-                self.topic,
-                value=value,
-                key=camera_key.encode("utf-8"),
-                callback=_on_delivery,
-            )
-            self._producer.poll(0)
-            remaining = self._producer.flush(timeout=self._delivery_timeout_sec)
+            producer = self._producer
+            if producer is None:
+                raise RuntimeError("Kafka producer not connected")
+            for index, (payload, camera_key) in enumerate(messages):
+                value = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                try:
+                    producer.produce(
+                        self.topic,
+                        value=value,
+                        key=camera_key.encode("utf-8"),
+                        callback=_on_delivery(index),
+                    )
+                except Exception as e:  # e.g. BufferError: the producer's own queue is full
+                    outcomes[index] = e
+                    break  # the rest would overtake this one
+                handed_over += 1
+                producer.poll(0)
+            remaining = producer.flush(timeout=self._delivery_timeout_sec)
 
-        if remaining > 0:
-            raise TimeoutError(f"Kafka flush timed out ({remaining} message(s) still in queue)")
-        if not delivery_done.wait(timeout=1.0):
-            raise TimeoutError("Kafka delivery callback not received")
-        if delivery_error[0] is not None:
-            raise delivery_error[0]
+        for index, outcome in enumerate(outcomes):
+            if outcome is confirmed:
+                outcomes[index] = None
+            elif outcome is None and index < handed_over:
+                outcomes[index] = TimeoutError(
+                    f"Kafka flush timed out ({remaining} message(s) still in queue)"
+                )
+            elif outcome is None:
+                outcomes[index] = RuntimeError("not sent: an earlier message was not accepted")
 
-        self._sent_count += 1
-        if self._sent_count % 50 == 0:
-            print(f"[Kafka Sender Agent] Published {self._sent_count} messages")
+        sent = sum(1 for outcome in outcomes if outcome is None)
+        if (self._sent_count + sent) // 50 > self._sent_count // 50:
+            print(f"[Kafka Sender Agent] Published {self._sent_count + sent} messages")
+        self._sent_count += sent
+        return outcomes
+
+    def _send_replay_group(self, group: List[Tuple[str, dict, str]]) -> Tuple[int, bool]:
+        """Send queued records (path, payload, key) as one group and empty the list.
+
+        Every record Kafka confirmed is removed from the queue, also when another one in
+        the group failed: keeping it would send it a second time on the next round.
+        Returns how many were sent and whether all of them were.
+        """
+        if not group:
+            return 0, True
+        try:
+            outcomes = self._send_kafka_batch([(payload, key) for _path, payload, key in group])
+        except Exception as e:
+            outcomes = [e] * len(group)
+
+        sent = 0
+        failed: Optional[Tuple[str, Exception]] = None
+        for (path, _payload, _key), error in zip(group, outcomes):
+            if error is not None:
+                failed = failed or (path, error)
+                continue
+            sent += 1
+            try:
+                self._remove_buffer_record(path)
+            except OSError as e:
+                print(
+                    f"[Kafka Sender Agent] Sent {os.path.basename(path)} but could not "
+                    f"remove it from the queue: {e}"
+                )
+        del group[:]
+
+        if failed is None:
+            return sent, True
+        path, error = failed
+        print(f"[Kafka Sender Agent] Replay stopped at {os.path.basename(path)}: {error}")
+        if self._is_kafka_transport_error(error):
+            self._mark_kafka_unhealthy(str(error))
+        return sent, False
 
     @staticmethod
     def _slug(value: Optional[str]) -> Optional[str]:
@@ -672,7 +889,7 @@ class KafkaSenderAgent:
             meta_path = local_path + ".meta.json"
             try:
                 if os.path.isfile(meta_path):
-                    os.remove(meta_path)
+                    self._unlink(meta_path)
             except OSError:
                 pass
 
@@ -707,7 +924,7 @@ class KafkaSenderAgent:
                 content_type="image/jpeg",
             )
             try:
-                os.remove(local_path)
+                self._unlink(local_path)
             except OSError:
                 pass
             self._clear_spill_payload_refs(payload, local_path)
@@ -836,9 +1053,9 @@ class KafkaSenderAgent:
                         length=len(data),
                         content_type="image/jpeg",
                     )
-                    os.remove(local_path)
+                    self._unlink(local_path)
                     if os.path.isfile(meta_path):
-                        os.remove(meta_path)
+                        self._unlink(meta_path)
                     uploaded += 1
                 except Exception as e:
                     print(
@@ -869,15 +1086,25 @@ class KafkaSenderAgent:
     def _replay_buffer(self) -> None:
         if not self._kafka_healthy:
             return
-        files = self._list_buffer_files()
-        if not files:
+        with self._buffer_lock:
+            # This listing is needed anyway; it also corrects the running count.
+            files = self._list_buffer_files()
+            self._recount_queue(files)
+            batch = files[: self._buffer_replay_batch]
+            # Taken under the lock a drop holds from start to end, so a record is either
+            # dropped before this point or left alone until the batch is over.
+            self._replaying = set(batch)
+        if not batch:
             return
 
-        batch = files[: self._buffer_replay_batch]
-        if self._replay_minio_workers > 1 and self._use_minio:
-            self._replay_buffer_parallel(batch)
-        else:
-            self._replay_buffer_sequential(batch)
+        try:
+            if self._replay_minio_workers > 1 and self._use_minio:
+                self._replay_buffer_parallel(batch)
+            else:
+                self._replay_buffer_sequential(batch)
+        finally:
+            with self._buffer_lock:
+                self._replaying = set()
 
     def _log_replay_batch_result(self, replayed: int, discarded: int) -> None:
         if replayed or discarded:
@@ -896,6 +1123,7 @@ class KafkaSenderAgent:
     def _replay_buffer_sequential(self, files: List[str]) -> None:
         replayed = 0
         discarded = 0
+        group: List[Tuple[str, dict, str]] = []  # ready for Kafka, oldest first
         for path in files:
             loaded = self._read_buffer_record(path)
             if loaded is None:
@@ -905,18 +1133,25 @@ class KafkaSenderAgent:
             try:
                 if payload.get("local_spill"):
                     self._upload_spill_to_minio(payload)
-
-                self._send_kafka_payload(payload, camera_key)
-                os.remove(path)
-                replayed += 1
             except FileNotFoundError as e:
                 self._discard_corrupt_buffer_file(path, f"missing spill JPEG ({e})")
                 discarded += 1
+                continue
             except Exception as e:
                 print(f"[Kafka Sender Agent] Replay stopped at {os.path.basename(path)}: {e}")
                 if self._is_kafka_transport_error(e):
                     self._mark_kafka_unhealthy(str(e))
                 break
+
+            group.append((path, payload, camera_key))
+            if len(group) >= self._replay_kafka_batch:
+                sent, ok = self._send_replay_group(group)
+                replayed += sent
+                if not ok:
+                    break
+
+        if group and self._kafka_healthy:
+            replayed += self._send_replay_group(group)[0]
 
         self._log_replay_batch_result(replayed, discarded)
 
@@ -986,6 +1221,7 @@ class KafkaSenderAgent:
                     executor.submit(_minio_worker, item)
 
         replayed = 0
+        group: List[Tuple[str, dict, str]] = []  # ready for Kafka, oldest first
         workers = max(2, self._replay_minio_workers)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="replay-minio") as executor:
             for kafka_idx, item in enumerate(items):
@@ -1018,15 +1254,16 @@ class KafkaSenderAgent:
                     self._minio_connected = False
                     break
 
-                try:
-                    self._send_kafka_payload(item.payload, item.camera_key)
-                    os.remove(item.path)
-                    replayed += 1
-                except Exception as e:
-                    print(f"[Kafka Sender Agent] Replay stopped at {os.path.basename(item.path)}: {e}")
-                    if self._is_kafka_transport_error(e):
-                        self._mark_kafka_unhealthy(str(e))
-                    break
+                group.append((item.path, item.payload, item.camera_key))
+                if len(group) >= self._replay_kafka_batch:
+                    sent, ok = self._send_replay_group(group)
+                    replayed += sent
+                    if not ok:
+                        break
+
+            # What was ready before the loop ended, or before it stopped on a MinIO problem.
+            if group and self._kafka_healthy:
+                replayed += self._send_replay_group(group)[0]
 
         self._log_replay_batch_result(replayed, discarded)
 

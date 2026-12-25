@@ -7,6 +7,9 @@ does not stall.
 Processing queue: bounded backlog between capture and detection. Larger maxsize tolerates
 bursts and slow inference (fewer dropped frames) at the cost of higher latency and RAM; when
 full, oldest pending frames are dropped so capture never blocks indefinitely.
+
+The backlog has two limits and the tighter one wins: a frame count, and the memory the
+pending frames hold. The count alone is not a memory bound: 500 frames of 1080p BGR are 3.1 GB.
 """
 
 import os
@@ -27,6 +30,11 @@ _PROCESS_SENTINEL = object()
 _DEFAULT_CAPTURE_FPS = 5.0
 _MAX_PROCESSING_QUEUE = 500
 _DEFAULT_PROCESSING_QUEUE_MAX = 500
+# Memory the pending frames of one camera may hold. 256 MB is 43 frames of 1080p BGR
+# (14 s at 3 fps) or 86 frames of 1080p NV12. 0 turns the memory limit off.
+_DEFAULT_PROCESSING_QUEUE_MAX_MB = 256
+_MAX_PROCESSING_QUEUE_MB = 4096
+_DROP_LOG_INTERVAL_SEC = 60.0
 _MAX_PROCESSING_WORKERS = 16
 _DEFAULT_PROCESSING_WORKERS = 3
 _DEFAULT_RTSP_TIMEOUT_US = 5_000_000  # 5s socket I/O timeout (FFmpeg -timeout, microseconds)
@@ -154,6 +162,14 @@ def _rtsp_socket_timeout_args(timeout_us: int) -> list[str]:
     return [_rtsp_timeout_cli_flag, str(timeout_us)]
 
 
+def _frame_nbytes(frame) -> int:
+    """Memory a queued frame holds (ndarray and Nv12Frame both report nbytes)."""
+    try:
+        return max(0, int(getattr(frame, "nbytes", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 class _StreamProbeFailed(Exception):
     """ffprobe could not describe the stream, so no connection is opened."""
 
@@ -171,6 +187,7 @@ class SnapshotCaptureAgent:
         camera_type: str = "rtsp",
         processing_queue_max: int = _DEFAULT_PROCESSING_QUEUE_MAX,
         processing_workers: int = _DEFAULT_PROCESSING_WORKERS,
+        processing_queue_max_mb: int = _DEFAULT_PROCESSING_QUEUE_MAX_MB,
     ):
         self.source = source
         self.fps = max(0.0, float(fps))
@@ -184,6 +201,14 @@ class SnapshotCaptureAgent:
         self.processing_queue_max = min(_MAX_PROCESSING_QUEUE, max(1, pq))
         pw = int(processing_workers)
         self.processing_workers = min(_MAX_PROCESSING_WORKERS, max(1, pw))
+        queue_mb = min(_MAX_PROCESSING_QUEUE_MB, max(0, int(processing_queue_max_mb)))
+        self._queue_max_bytes = queue_mb * 1024 * 1024
+        # Bytes held by frames waiting in processing_queue; changed by capture and workers.
+        self._queued_bytes = 0
+        self._queue_bytes_lock = threading.Lock()
+        self.frames_dropped = 0
+        self._drops_unreported = 0
+        self._last_drop_log = float("-inf")
 
         self._input_for_ffmpeg: Optional[str] = None
         self.is_running = False
@@ -223,6 +248,7 @@ class SnapshotCaptureAgent:
         decode = f"qsv:{self._vaapi_device}" if self._vaapi_device else "software"
         print(
             f"[Capture Agent {self.camera_id}] Processing queue depth: {self.processing_queue_max}, "
+            f"memory: {f'{queue_mb} MB' if queue_mb else 'unlimited'}, "
             f"workers: {self.processing_workers}, decode={decode} "
             f"(higher queue = more backlog tolerance, more latency/RAM if detection is slow)"
         )
@@ -284,7 +310,7 @@ class SnapshotCaptureAgent:
                         break
                     except Full:
                         try:
-                            self.processing_queue.get_nowait()
+                            self._forget_queued(self.processing_queue.get_nowait())
                         except Empty:
                             pass
             for thread in self.processing_threads:
@@ -381,17 +407,56 @@ class SnapshotCaptureAgent:
         return bool(self._conn_hw_decoder)
 
     def _offer_processing(self, item: Tuple[float, np.ndarray]) -> None:
-        """Enqueue for the worker; drop oldest pending frames if queue is full."""
+        """Enqueue for the worker; drop oldest pending frames if the queue is full.
+
+        Full means the frame count or the memory limit, whichever is reached first."""
         self._last_frame_at = time.monotonic()
+        size = _frame_nbytes(item[1])
+        limit = self._queue_max_bytes
+        while limit and self._queued_bytes + size > limit:
+            if not self._drop_oldest_pending():
+                break  # nothing is pending: one frame over the limit is still processed
+        with self._queue_bytes_lock:
+            # Before the put: a worker may take the frame and subtract it right away.
+            self._queued_bytes += size
         while True:
             try:
                 self.processing_queue.put_nowait(item)
                 return
             except Full:
-                try:
-                    self.processing_queue.get_nowait()
-                except Empty:
-                    pass
+                self._drop_oldest_pending()
+
+    def _drop_oldest_pending(self) -> bool:
+        """Drop the oldest pending frame. False when the queue was already empty."""
+        try:
+            item = self.processing_queue.get_nowait()
+        except Empty:
+            return False
+        self._forget_queued(item)
+        if item is _PROCESS_SENTINEL:
+            return True
+        self.frames_dropped += 1
+        self._drops_unreported += 1
+        now = time.monotonic()
+        if now - self._last_drop_log >= _DROP_LOG_INTERVAL_SEC:
+            # Dropping was silent before; a store that falls behind should show it in the log.
+            print(
+                f"[Capture Agent {self.camera_id}] Detection is behind: dropped "
+                f"{self._drops_unreported} pending frame(s) since the last report "
+                f"(queue {self.processing_queue.qsize()} frames, "
+                f"{self._queued_bytes // (1024 * 1024)} MB)"
+            )
+            self._drops_unreported = 0
+            self._last_drop_log = now
+        return True
+
+    def _forget_queued(self, item) -> None:
+        """Take a frame that left the queue off the memory count."""
+        if item is _PROCESS_SENTINEL:
+            return
+        size = _frame_nbytes(item[1])
+        with self._queue_bytes_lock:
+            self._queued_bytes = max(0, self._queued_bytes - size)
 
     def _processing_loop(self) -> None:
         while True:
@@ -401,6 +466,7 @@ class SnapshotCaptureAgent:
                 continue
             if item is _PROCESS_SENTINEL:
                 break
+            self._forget_queued(item)
             ts, frame = item
             if self.callback is None:
                 continue

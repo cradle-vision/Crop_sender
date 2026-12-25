@@ -93,6 +93,7 @@ class StreamManager:
         self._last_rtmp_fail_mono: dict[str, float] = {}
         self._start_locks: dict[str, asyncio.Lock] = {}
         self._lock = asyncio.Lock()
+        self._reload_lock = asyncio.Lock()
         self._upstream: UpstreamPusher | None = None
         if cfg.delivery in ("upstream_rtmp", "both"):
             self._upstream = UpstreamPusher(
@@ -109,7 +110,19 @@ class StreamManager:
         return list(self._cameras.keys())
 
     def reload_cameras_from_config(self) -> bool:
-        """Re-read cameras.yaml without ffprobe (instant — no 10s+ block per start)."""
+        """Re-read cameras.yaml and take it into use. Blocks: see reload_cameras()."""
+        cfg = self._load_camera_config()
+        if cfg is None:
+            return False
+        self._apply_camera_config(cfg)
+        return True
+
+    def _load_camera_config(self) -> AgentConfig | None:
+        """Read cameras.yaml and work out each camera's live-view URL. Changes nothing here.
+
+        Slow: every camera is checked over RTSP, and a new camera or one whose address
+        changed is probed with ffprobe (up to 12 s for one that does not answer).
+        """
         try:
             from streaming_agent.config import (
                 CameraEntry,
@@ -172,20 +185,36 @@ class StreamManager:
                         )
                     )
             cfg.cameras = merged
-            self.cfg = cfg
-            self._cameras = dict(cfg.camera_rtsp_map())
-            self._camera_scales = dict(cfg.camera_scale_map())
-            self._camera_transports = dict(cfg.camera_transport_map())
-            self._camera_mains = cfg.camera_main_rtsp_map()
-            for camera_id, url in self._cameras.items():
-                st = self._streams.get(camera_id)
-                if st:
-                    st.rtsp_url = url
-            logger.info("camera config reloaded ids=%s", list(self._cameras.keys()))
-            return True
+            return cfg
         except Exception:
             logger.exception("camera config reload failed")
-            return False
+            return None
+
+    def _apply_camera_config(self, cfg: AgentConfig) -> None:
+        self.cfg = cfg
+        self._cameras = dict(cfg.camera_rtsp_map())
+        self._camera_scales = dict(cfg.camera_scale_map())
+        self._camera_transports = dict(cfg.camera_transport_map())
+        self._camera_mains = cfg.camera_main_rtsp_map()
+        for camera_id, url in self._cameras.items():
+            st = self._streams.get(camera_id)
+            if st:
+                st.rtsp_url = url
+        logger.info("camera config reloaded ids=%s", list(self._cameras.keys()))
+
+    async def reload_cameras(self) -> bool:
+        """Re-read cameras.yaml without holding up the event loop, one reload at a time.
+
+        The slow reading runs in a thread: on the loop it would stop the heartbeat to the
+        backend and every other stream for seconds per camera that does not answer. The
+        result is taken into use back on the loop, so nothing here changes under a reader.
+        """
+        async with self._reload_lock:
+            cfg = await asyncio.to_thread(self._load_camera_config)
+            if cfg is None:
+                return False
+            self._apply_camera_config(cfg)
+            return True
 
     def streams_active_count(self) -> int:
         if self._upstream:
@@ -237,7 +266,7 @@ class StreamManager:
     async def _on_upstream_ffmpeg_exit(
         self, camera_id: str, exit_code: int, stderr_tail: str
     ) -> None:
-        """FFmpeg завершился без нашего SIGTERM — сбрасываем active и шлём stream_error на бэкенд."""
+        """FFmpeg ended and we did not stop it: reset active, tell the backend, restart if wanted."""
         await self.handle_upstream_ffmpeg_exit(camera_id, exit_code, stderr_tail)
 
     def _maybe_fallback_from_corrupt_substream(
@@ -415,7 +444,6 @@ class StreamManager:
             camera_id in self._streaming_wanted
             and self._upstream is not None
             and self.cfg.delivery in ("upstream_rtmp", "both")
-            and exit_code not in (-15, -9)
         )
 
         logger.warning(
@@ -534,7 +562,7 @@ class StreamManager:
         if not self._upstream:
             return
         while camera_id in self._streaming_wanted:
-            self.reload_cameras_from_config()
+            await self.reload_cameras()
             attempt = max(1, self._restart_attempts.get(camera_id, 0))
             delay = self._restart_delay_sec(attempt, exit_code, uptime=uptime)
             rtsp_url = self._restore_canonical_rtsp_url(camera_id) or rtsp_url
@@ -641,7 +669,7 @@ class StreamManager:
     async def _start_stream_locked(
         self, camera_id: str, session_id: str | None = None
     ) -> dict[str, Any]:
-        self.reload_cameras_from_config()
+        await self.reload_cameras()
         d = self.cfg.delivery
         if camera_id not in self._cameras:
             payload = {
@@ -899,7 +927,11 @@ class StreamManager:
                     return payload
 
                 if st.stop_task and not st.stop_task.done():
-                    st.stop_task.cancel()
+                    # The idle stop gets here itself (it calls us with force=True). Cancelling
+                    # it would cut this very call off at its next wait: relay left pulling the
+                    # camera, no stream_stopped sent.
+                    if st.stop_task is not asyncio.current_task():
+                        st.stop_task.cancel()
                     st.stop_task = None
 
                 if not force and st.viewers == 0:
