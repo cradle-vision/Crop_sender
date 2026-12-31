@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import numpy as np
@@ -10,6 +11,12 @@ try:
     _TURBO = TurboJPEG()
 except Exception:
     _TURBO = None
+
+
+# Smaller files with the same pixels: libjpeg-turbo builds its Huffman tables from each picture
+# (TJ_OPTIMIZE=1). Lossless, so recognition results do not change. Off by default.
+if os.getenv("JPEG_OPTIMIZE", "").strip().lower() in ("1", "true", "yes", "on"):
+    os.environ["TJ_OPTIMIZE"] = "1"
 
 
 def encode_jpeg_bgr(frame: np.ndarray, quality: int = 100) -> Optional[bytes]:
